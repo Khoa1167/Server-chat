@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const Report = require('../models/Report');
 const Message = require('../models/Message');
 const Room = require('../models/Room');
@@ -133,20 +134,27 @@ async function listReports() {
   });
 }
 
+// Xử lý báo cáo đúng 1 lần: chỉ request đổi được pending → status mới được chỉnh trust score.
 async function resolveReport(reportId, status) {
-  const report = await Report.findById(reportId);
-  if (!report) {
+  if (!mongoose.isValidObjectId(reportId)) {
     throw new AppError('Không tìm thấy báo cáo', 404);
   }
 
-  report.status = status;
   const now = new Date();
+  // TTL auto-delete: 30 ngày nếu bác bỏ, 90 ngày nếu duyệt (không giữ nội dung nhạy cảm vô hạn)
+  const ttlDays = status === 'dismissed' ? 30 : 90;
+  const report = await Report.findOneAndUpdate(
+    { _id: reportId, status: 'pending' },
+    { status, expiresAt: new Date(now.getTime() + ttlDays * 24 * 60 * 60 * 1000) },
+    { new: true }
+  );
+  if (!report) {
+    if (await Report.exists({ _id: reportId })) throw new AppError('Báo cáo đã được xử lý', 409);
+    throw new AppError('Không tìm thấy báo cáo', 404);
+  }
 
   if (status === 'dismissed') {
-    // 1. TTL Auto-delete sau 30 ngày nếu bác bỏ (tránh lưu rác)
-    report.expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-
-    // 2. Trừ Trust Score của reporter (Sàn tối thiểu = 10, không khóa vĩnh viễn)
+    // Trừ Trust Score của reporter (Sàn tối thiểu = 10, không khóa vĩnh viễn)
     const reporterUser = await User.findById(report.reporter);
     if (reporterUser) {
       const newScore = Math.max(10, (reporterUser.reportTrustScore || 100) - 10);
@@ -154,10 +162,7 @@ async function resolveReport(reportId, status) {
       await reporterUser.save();
     }
   } else if (status === 'reviewed') {
-    // 1. TTL Auto-delete sau 90 ngày cho reviewed (không giữ nội dung nhạy cảm vô hạn)
-    report.expiresAt = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000);
-
-    // 2. Cộng Trust Score có cap (Tối đa +15/ngày) để tránh gaming từ alt-accounts
+    // Cộng Trust Score có cap (Tối đa +15/ngày) để tránh gaming từ alt-accounts
     const reporterUser = await User.findById(report.reporter);
     if (reporterUser) {
       const todayStr = now.toISOString().split('T')[0];
@@ -177,7 +182,6 @@ async function resolveReport(reportId, status) {
     }
   }
 
-  await report.save();
   return report;
 }
 

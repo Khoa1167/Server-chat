@@ -1,4 +1,5 @@
-// Loại bỏ đệ quy key bắt đầu bằng "$" hoặc chứa "." khỏi req.body/query/params, ngăn NoSQL injection.
+// Loại bỏ đệ quy key bắt đầu bằng "$" hoặc chứa "." khỏi req.body/params, ngăn NoSQL injection.
+// req.query luôn là chuỗi phẳng (query parser ở index.js) nên không cần lọc.
 function stripMongoOperators(value) {
   if (Array.isArray(value)) {
     value.forEach(stripMongoOperators);
@@ -16,9 +17,11 @@ function stripMongoOperators(value) {
   return value;
 }
 
-module.exports = function sanitizeMongo(req, res, next) {
+function sanitizeMongo(req, res, next) {
   if (req.body) stripMongoOperators(req.body);
-  if (req.query) stripMongoOperators(req.query);
   if (req.params) stripMongoOperators(req.params);
   next();
 };
+
+module.exports = sanitizeMongo;
+module.exports.stripMongoOperators = stripMongoOperators;

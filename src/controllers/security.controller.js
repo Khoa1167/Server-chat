@@ -19,13 +19,13 @@ exports.checkLink = async (req, res) => {
     if (userLimit.limited || ipLimit.limited) {
       const retryAfterMs = Math.max(userLimit.retryAfterMs || 0, ipLimit.retryAfterMs || 0);
       res.set('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
-      return res.status(429).json({ safe: true, unknown: true, message: 'Bạn đã dùng hết lượt kiểm tra liên kết, hãy thử lại sau.' });
+      return res.status(429).json({ safe: null, unknown: true, message: 'Bạn đã dùng hết lượt kiểm tra liên kết, hãy thử lại sau.' });
     }
 
     const result = await securityService.checkLinkSafety(url, req.log);
     res.json(result);
   } catch (err) {
     req.log.error({ err }, 'Check link error');
-    res.json({ safe: true }); // Fallback an toàn, không crash app
+    res.json({ safe: null, unknown: true });
   }
 };

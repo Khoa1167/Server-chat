@@ -29,23 +29,10 @@ module.exports = async function registerPresenceHandlers(io, socket) {
   const userId = socket.user._id;
   const userKey = userId.toString();
 
-  // Reconnect trong lúc đang chờ xác nhận offline (grace period) → hủy, không có gì để ghi vì
-  // Mongo/presenceStore vẫn đang coi user là online.
-  clearTimeout(pendingOfflineTimers.get(userKey));
-  pendingOfflineTimers.delete(userKey);
-
-  if (!(await presenceStore.isOnline(userId))) {
-    await User.findByIdAndUpdate(userId, { isOnline: true });
-    await presenceStore.markOnline(userId);
-    await broadcastPresence(io, userId, 'user:online', { userId });
-  }
-
+  // Đăng ký disconnect trước mọi await để không lỡ sự kiện khi socket ngắt sớm.
   socket.on('disconnect', async () => {
     try {
-      const activeSockets = await io.fetchSockets();
-      const hasOtherConnections = activeSockets.some(
-        s => s.data.user?._id.toString() === userKey
-      );
+      const hasOtherConnections = (await io.in(`user:${userKey}`).fetchSockets()).length > 0;
 
       if (hasOtherConnections) {
         logger.debug(`🟡 ${socket.user.username} disconnected one of their connections`);
@@ -55,9 +42,7 @@ module.exports = async function registerPresenceHandlers(io, socket) {
       const timer = setTimeout(async () => {
         pendingOfflineTimers.delete(userKey);
         try {
-          const stillActive = (await io.fetchSockets()).some(
-            s => s.data.user?._id.toString() === userKey
-          );
+          const stillActive = (await io.in(`user:${userKey}`).fetchSockets()).length > 0;
           if (stillActive) return;
 
           await User.findByIdAndUpdate(userId, { isOnline: false, lastSeen: new Date() });
@@ -74,4 +59,15 @@ module.exports = async function registerPresenceHandlers(io, socket) {
       logger.error({ err, userId }, 'Lỗi khi xử lý disconnect');
     }
   });
+
+  // Reconnect trong lúc đang chờ xác nhận offline (grace period) → hủy, không có gì để ghi vì
+  // Mongo/presenceStore vẫn đang coi user là online.
+  clearTimeout(pendingOfflineTimers.get(userKey));
+  pendingOfflineTimers.delete(userKey);
+
+  if (!(await presenceStore.isOnline(userId))) {
+    await User.findByIdAndUpdate(userId, { isOnline: true });
+    await presenceStore.markOnline(userId);
+    await broadcastPresence(io, userId, 'user:online', { userId });
+  }
 };

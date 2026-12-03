@@ -16,6 +16,8 @@ const logger = require('../config/logger');
 const UPLOAD_URL_SECONDS = 5 * 60;
 const DOWNLOAD_URL_SECONDS = 5 * 60;
 const PENDING_UPLOAD_MS = 15 * 60 * 1000;
+// TTL Mongo trễ hơn hạn object để worker kịp xóa object R2 trước khi document biến mất.
+const PENDING_RECORD_GRACE_MS = 24 * 60 * 60 * 1000;
 const UPLOADED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SIZE = Object.freeze({ image: 10 * 1024 * 1024, audio: 10 * 1024 * 1024, file: 25 * 1024 * 1024 });
 
@@ -59,12 +61,16 @@ async function createUpload(roomId, userId, type, expectedSize) {
   const attachmentId = crypto.randomUUID();
   const objectKey = `rooms/${roomId}/${attachmentId}`;
   const expiresAt = new Date(Date.now() + PENDING_UPLOAD_MS);
-  await Attachment.create({ attachmentId, room: roomId, owner: userId, objectKey, type, expectedSize, expiresAt, objectExpiresAt: expiresAt });
+  await Attachment.create({
+    attachmentId, room: roomId, owner: userId, objectKey, type, expectedSize,
+    expiresAt: new Date(expiresAt.getTime() + PENDING_RECORD_GRACE_MS), objectExpiresAt: expiresAt,
+  });
 
   const uploadUrl = await getSignedUrl(client, new PutObjectCommand({
     Bucket: bucket,
     Key: objectKey,
     ContentType: 'application/octet-stream',
+    ContentLength: expectedSize,
   }), { expiresIn: UPLOAD_URL_SECONDS });
 
   return { attachmentId, uploadUrl, expiresAt };
@@ -120,10 +126,16 @@ async function deleteAttachment(attachment) {
   try {
     const { bucket, client } = r2();
     await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: attachment.objectKey }));
+    await Attachment.deleteOne({ _id: attachment._id });
   } catch (err) {
     logger.error({ err, attachmentId: attachment.attachmentId }, 'Không thể xóa attachment R2');
+    await scheduleObjectCleanup({ _id: attachment._id });
   }
-  await Attachment.deleteOne({ _id: attachment._id });
+}
+
+// Giữ document để cleanupExpiredAttachments thử xóa lại object R2.
+function scheduleObjectCleanup(filter) {
+  return Attachment.updateMany(filter, { $set: { message: null, objectExpiresAt: new Date(), expiresAt: null } });
 }
 
 async function deleteAttachmentForMessage(messageId) {
@@ -140,10 +152,11 @@ async function deleteAttachmentsForRoom(roomId) {
       const Objects = attachments.slice(index, index + 1000).map(({ objectKey: Key }) => ({ Key }));
       await client.send(new DeleteObjectsCommand({ Bucket: bucket, Delete: { Objects, Quiet: true } }));
     }
+    await Attachment.deleteMany({ room: roomId });
   } catch (err) {
     logger.error({ err, roomId }, 'Không thể xóa attachment R2 của phòng');
+    await scheduleObjectCleanup({ room: roomId });
   }
-  await Attachment.deleteMany({ room: roomId });
 }
 
 async function cleanupExpiredAttachments() {

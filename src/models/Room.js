@@ -13,6 +13,8 @@ const roomSchema = new mongoose.Schema({
   description: { type: String, default: '' },
   isPrivate:   { type: Boolean, default: false },
   isDM:        { type: Boolean, default: false },
+  // Cặp userId đã sắp xếp của DM — unique để hai người không có hai phòng DM.
+  dmKey:       { type: String, default: undefined },
   inviteCode:  {
     type: String,
     default: () => crypto.randomBytes(6).toString('hex'), // mã 12 ký tự ngẫu nhiên
@@ -58,6 +60,7 @@ roomSchema.index({ members: 1 });
 // GET /api/rooms/all lọc theo isPrivate:false — collection nhỏ hơn Message nhiều nên ưu tiên thấp
 // hơn, nhưng vẫn nên có khi danh sách phòng công khai lớn dần.
 roomSchema.index({ isPrivate: 1 });
+roomSchema.index({ dmKey: 1 }, { unique: true, partialFilterExpression: { dmKey: { $type: 'string' } } });
 
 // Partial unique index thay vì unique:true thẳng — phòng cũ có inviteCode:null sẽ lỗi E11000 nếu không loại trừ.
 roomSchema.index(

@@ -15,8 +15,35 @@ const roomsListCache = require('../utils/roomsListCache');
 const { createNotification } = require('./notifications.service');
 const { deleteAttachmentsForRoom } = require('./attachments.service');
 const sfu = require('./sfu.service');
+const { checkRateWindow } = require('../utils/rateLimiter');
 
 const MAX_ROOM_MEMBERS = 50;
+// Thêm thành viên bằng 1 update có điều kiện: request đồng thời không vượt giới hạn hay thêm trùng.
+async function addMemberAtomic(room, userId, pullFrom) {
+  const uidStr = userId.toString();
+  const update = { $addToSet: { members: userId }, $set: { [`memberJoinedAt.${uidStr}`]: new Date() } };
+  if (pullFrom) update.$pull = { [pullFrom]: userId };
+  const updated = await Room.findOneAndUpdate(
+    { _id: room._id, members: { $ne: userId }, [`members.${MAX_ROOM_MEMBERS - 1}`]: { $exists: false } },
+    update,
+    { new: true },
+  );
+  if (updated) return updated;
+  const current = await Room.findById(room._id).select('members');
+  if (current?.members.some(m => m.toString() === uidStr)) throw new AppError('Người này đã là thành viên', 400);
+  throw new AppError(`Phòng đã đạt giới hạn tối đa ${MAX_ROOM_MEMBERS} thành viên`, 400);
+}
+
+// Kiểm tra quyền + rate limit trước khi multer tải ảnh phòng lên Cloudinary.
+async function assertRoomImageUploadAllowed(roomId, userId, ownerOnly) {
+  const limit = await checkRateWindow('room-image-upload', userId.toString(), { maxCount: 10, windowMs: 60 * 60 * 1000 });
+  if (limit.limited) throw new AppError('Bạn tải ảnh quá nhiều lần, vui lòng thử lại sau.', 429);
+  const room = await requireMembership(userId, roomId);
+  if (ownerOnly && (room.isDM || room.createdBy.toString() !== userId.toString())) {
+    throw new AppError('Chỉ chủ phòng mới có thể đổi avatar phòng', 403);
+  }
+}
+
 function assertRoomNotFull(room, adding = 1) {
   if (room.members.length + adding > MAX_ROOM_MEMBERS) {
     throw new AppError(`Phòng đã đạt giới hạn tối đa ${MAX_ROOM_MEMBERS} thành viên`, 400);
@@ -242,6 +269,10 @@ async function listPublicRooms(viewerId) {
 }
 
 async function getRoomMessages(roomId, userId, { before, limit = 30 }) {
+  const pageSize = Number(limit);
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) throw new AppError('limit phải từ 1 đến 100', 400);
+  const beforeDate = before ? new Date(before) : null;
+  if (beforeDate && Number.isNaN(beforeDate.getTime())) throw new AppError('before không hợp lệ', 400);
   // Kiểm tra xem user có phải thành viên phòng không (Sửa lỗi IDOR)
   const room = await Room.findById(roomId);
   if (!room) throw new AppError('Phòng không tồn tại', 404);
@@ -258,7 +289,7 @@ async function getRoomMessages(roomId, userId, { before, limit = 30 }) {
   };
   // Cursor-based (createdAt), không skip — skip vẫn duyệt qua N document đã bỏ, chậm dần khi phân trang sâu.
   const createdAtFilter = {};
-  if (before) createdAtFilter.$lt = new Date(before);
+  if (beforeDate) createdAtFilter.$lt = beforeDate;
   // Thành viên mới (từ khi có memberJoinedAt) chỉ thấy tin nhắn từ lúc join trở đi — không set
   // (thành viên cũ trước khi có tính năng này) thì bỏ qua, giữ nguyên xem được toàn bộ lịch sử.
   const joinedAt = getMemberJoinedAt(room, userId);
@@ -268,11 +299,11 @@ async function getRoomMessages(roomId, userId, { before, limit = 30 }) {
   // .lean() — xem giải thích ở listMyRooms() phía trên; không cần .toObject({flattenMaps:true}) nữa.
   const messages = await Message.find(query)
     .populate('sender', userFields.BASIC) // Sửa lỗi hiển thị Nickname
-    .populate({ path: 'replyTo', select: 'sender content type fileName isDeleted iv tag', populate: { path: 'sender', select: userFields.BASIC } })
-    .populate({ path: 'forwardedFrom', select: 'sender content iv tag', populate: { path: 'sender', select: userFields.MINIMAL } })
+    .populate({ path: 'replyTo', select: 'sender content type fileName isDeleted isEdited clientMsgId iv tag scheme senderDeviceId epoch', populate: { path: 'sender', select: userFields.BASIC } })
+    .populate({ path: 'forwardedFrom', select: 'sender content isEdited clientMsgId iv tag scheme senderDeviceId epoch', populate: { path: 'sender', select: userFields.MINIMAL } })
     .populate('reactions.users', userFields.MINIMAL)
     .sort({ createdAt: -1 })
-    .limit(Number(limit))
+    .limit(pageSize)
     .lean();
 
   return messages.reverse();
@@ -307,11 +338,7 @@ async function addMemberOrRequest(room, userDoc, io, alwaysPending = false) {
     return { status: 'pending' };
   }
 
-  assertRoomNotFull(room);
-  room.members.push(userDoc._id);
-  room.memberJoinedAt.set(uidStr, new Date());
-  room.pendingRequests = room.pendingRequests.filter(p => p.toString() !== uidStr);
-  await room.save();
+  room = await addMemberAtomic(room, userDoc._id, 'pendingRequests');
   await rotateSenderKeyForMembershipChange(room, io);
 
   // Epoch mới bảo đảm thành viên vừa vào không có Sender Key của lịch sử cũ.
@@ -570,7 +597,7 @@ async function listJoinRequests(roomId, userId) {
 }
 
 async function approveJoinRequest(roomId, adminUserId, targetUserId, io) {
-  const room = await requireMembership(adminUserId, roomId);
+  let room = await requireMembership(adminUserId, roomId);
   if (!isOwnerOrAdmin(room, adminUserId)) {
     throw new AppError('Chỉ quản trị viên nhóm mới có thể duyệt yêu cầu tham gia', 403);
   }
@@ -585,11 +612,7 @@ async function approveJoinRequest(roomId, adminUserId, targetUserId, io) {
     throw new AppError('Không thể duyệt yêu cầu tham gia của người này', 403);
   }
 
-  assertRoomNotFull(room);
-  room.pendingRequests = room.pendingRequests.filter(p => p.toString() !== targetUserId);
-  room.members.push(requester._id);
-  room.memberJoinedAt.set(targetUserId, new Date());
-  await room.save();
+  room = await addMemberAtomic(room, requester._id, 'pendingRequests');
   await rotateSenderKeyForMembershipChange(room, io);
   await room.populate('members', userFields.WITH_STATUS);
 
@@ -689,17 +712,13 @@ async function listMyPendingInvites(userId) {
 }
 
 async function acceptInvite(roomId, user, io) {
-  const room = await Room.findById(roomId);
+  let room = await Room.findById(roomId);
   if (!room) throw new AppError('Phòng không tồn tại', 404);
   if (!room.pendingInvites.some(p => p.toString() === user._id.toString())) {
     throw new AppError('Không tìm thấy lời mời này', 404);
   }
 
-  assertRoomNotFull(room);
-  room.pendingInvites = room.pendingInvites.filter(p => p.toString() !== user._id.toString());
-  room.members.push(user._id);
-  room.memberJoinedAt.set(user._id.toString(), new Date());
-  await room.save();
+  room = await addMemberAtomic(room, user._id, 'pendingInvites');
   await rotateSenderKeyForMembershipChange(room, io);
   await room.populate('members', userFields.WITH_STATUS);
 
@@ -731,31 +750,60 @@ async function declineInvite(roomId, userId) {
 
 // ─── Sender Key (mã hóa nhóm) ───────────────────────────────────────────────
 
-async function distributeSenderKey(roomId, user, { epoch, senderDeviceId, encryptedKeys }, io) {
+// Dữ liệu được ký của 1 bản phân phối Sender Key — phải khớp từng byte với client (crypto/senderKeySignature.js).
+function senderKeyDistributionBytes({ roomId, epoch, senderDeviceId, encryptedKeys }) {
+  const entries = Object.entries(encryptedKeys).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return Buffer.from(JSON.stringify(['chat:v2:skd', String(roomId), epoch, senderDeviceId, entries]), 'utf8');
+}
+
+function isValidDistributionSignature(signingPublicKey, distribution, signature) {
+  try {
+    const key = crypto.createPublicKey({ key: JSON.parse(signingPublicKey), format: 'jwk' });
+    return crypto.verify('sha256', senderKeyDistributionBytes(distribution), { key, dsaEncoding: 'ieee-p1363' }, Buffer.from(signature, 'base64'));
+  } catch {
+    return false;
+  }
+}
+
+// Bản phân phối kèm khóa ký của thiết bị gửi (kể cả thiết bị đã thu hồi) để client xác minh chữ ký.
+async function withSigningKey(doc) {
+  const sender = await User.findById(doc.senderUser).select('devices.deviceId devices.signingPublicKey').lean();
+  const device = sender?.devices.find(d => d.deviceId === doc.senderDeviceId);
+  return { ...doc.toObject({ flattenMaps: true }), senderSigningPublicKey: device?.signingPublicKey || null };
+}
+
+async function distributeSenderKey(roomId, user, { epoch, senderDeviceId, encryptedKeys, signature }, io) {
   const room = await requireMembership(user._id, roomId);
 
-  if (epoch === undefined || !senderDeviceId || !encryptedKeys || typeof encryptedKeys !== 'object') {
-    throw new AppError('Thiếu epoch, senderDeviceId hoặc encryptedKeys', 400);
+  if (!Number.isSafeInteger(epoch) || epoch < 0 || typeof senderDeviceId !== 'string' || !encryptedKeys
+    || typeof encryptedKeys !== 'object' || Array.isArray(encryptedKeys)
+    || !Object.values(encryptedKeys).every(value => typeof value === 'string')
+    || typeof signature !== 'string' || signature.length > 200) {
+    throw new AppError('Thiếu hoặc sai epoch, senderDeviceId, encryptedKeys hoặc signature', 400);
   }
 
   // Chặn giả mạo senderDeviceId của thiết bị người khác (unique index room+epoch+senderDeviceId
   // sẽ cho phép ghi đè distribution hợp lệ nếu không chặn ở đây)
-  const ownsDevice = user.devices.some(d => d.deviceId === senderDeviceId && !d.isRevoked);
-  if (!ownsDevice) {
+  const device = user.devices.find(d => d.deviceId === senderDeviceId && !d.isRevoked);
+  if (!device) {
     throw new AppError('senderDeviceId không thuộc về thiết bị đang hoạt động của bạn', 403);
+  }
+  if (!isValidDistributionSignature(device.signingPublicKey, { roomId: room._id, epoch, senderDeviceId, encryptedKeys }, signature)) {
+    throw new AppError('Chữ ký bản phân phối Sender Key không hợp lệ', 400);
   }
 
   const doc = await SenderKeyDistribution.findOneAndUpdate(
-    { room: room._id, epoch, senderDeviceId },
-    { room: room._id, epoch, senderDeviceId, senderUser: user._id, encryptedKeys },
+    { room: room._id, epoch, senderDeviceId, senderUser: user._id },
+    { room: room._id, epoch, senderDeviceId, senderUser: user._id, encryptedKeys, signature },
     { upsert: true, new: true }
   );
 
+  const payload = { ...doc.toObject({ flattenMaps: true }), senderSigningPublicKey: device.signingPublicKey };
   if (io) {
-    io.to(room._id.toString()).emit('sender_key:new', doc.toObject({ flattenMaps: true }));
+    io.to(room._id.toString()).emit('sender_key:new', payload);
   }
 
-  return doc.toObject({ flattenMaps: true });
+  return payload;
 }
 
 async function getSenderKeyDoc(roomId, userId, { epoch, senderDeviceId }) {
@@ -765,10 +813,10 @@ async function getSenderKeyDoc(roomId, userId, { epoch, senderDeviceId }) {
     throw new AppError('Thiếu epoch hoặc senderDeviceId', 400);
   }
 
-  const doc = await SenderKeyDistribution.findOne({ room: room._id, epoch, senderDeviceId });
+  const doc = await SenderKeyDistribution.findOne({ room: room._id, epoch: Number(epoch), senderDeviceId: String(senderDeviceId) });
   if (!doc) throw new AppError('Chưa có Sender Key cho epoch này', 404);
 
-  return doc.toObject({ flattenMaps: true });
+  return withSigningKey(doc);
 }
 
 // Tăng senderKeyEpoch của phòng + báo cho cả phòng biết — dùng chung bởi rotate-key thủ công
@@ -778,6 +826,7 @@ async function bumpSenderKeyEpoch(room, io) {
     $inc: { senderKeyEpoch: 1 },
     $set: { senderKeyEpochMessageCount: 0, senderKeyEpochStartedAt: new Date() },
   }, { new: true });
+  if (!updated) throw new AppError('Phòng không tồn tại', 404);
   if (io) {
     io.to(room._id.toString()).emit('sender_key:rotated', { roomId: room._id.toString(), epoch: updated.senderKeyEpoch });
   }
@@ -836,7 +885,8 @@ async function rotateDmSenderKeyEpochsForUser(userId, io) {
       $inc: { senderKeyEpoch: 1 },
       $set: { senderKeyEpochMessageCount: 0, senderKeyEpochStartedAt: new Date() },
     }, { new: true }).select('senderKeyEpoch members');
-    (updated?.members || room.members || []).forEach(memberId => memberIds.add(memberId.toString()));
+    if (!updated) return; // phòng vừa bị xóa đồng thời
+    updated.members.forEach(memberId => memberIds.add(memberId.toString()));
     if (io) io.to(room._id.toString()).emit('sender_key:rotated', { roomId: room._id.toString(), epoch: updated.senderKeyEpoch });
   }));
   await Promise.all([...memberIds].map(memberId => roomsListCache.invalidate(memberId)));
@@ -1123,6 +1173,8 @@ async function revokePermission(roomId, granterId, targetUserId, key, io) {
 }
 
 module.exports = {
+  senderKeyDistributionBytes,
+  assertRoomImageUploadAllowed,
   listMyRooms,
   createRoom,
   listPublicRooms,

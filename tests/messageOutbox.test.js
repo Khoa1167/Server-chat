@@ -39,7 +39,7 @@ test('retry after a lost acknowledgement returns the saved message without inser
   let retry;
   await handlers.get('message:send')(payload, result => { retry = result; });
   assert.equal(create.mock.calls.length, 1);
-  assert.equal(create.mock.calls[0].arguments[0].clientMsgId, undefined);
+  assert.equal(create.mock.calls[0].arguments[0].clientMsgId, payload.clientMsgId);
   assert.equal(broadcasts.filter(event => event.event === 'message:new').length, 1);
   assert.equal(retry.success, true);
   assert.equal(retry.message.clientMsgId, payload.clientMsgId);

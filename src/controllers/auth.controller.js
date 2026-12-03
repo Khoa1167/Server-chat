@@ -241,7 +241,7 @@ exports.verifyEmailChange = async (req, res) => {
 
 exports.changePassword = async (req, res) => {
   try {
-    res.json(await authService.changePassword(req.user, req.body));
+    res.json(await authService.changePassword(req.user, req.body, req.app.get('socketio')));
   } catch (err) {
     handleError(res, err);
   }
@@ -299,7 +299,7 @@ exports.verifyResetOtp = async (req, res) => {
 
 exports.requestAccountDeletion = async (req, res) => {
   try {
-    const result = await accountDeletionService.requestAccountDeletion(req.user, req.body);
+    const result = await accountDeletionService.requestAccountDeletion(req.user, req.body, req.app.get('socketio'));
     res.json(result);
   } catch (err) {
     handleWithCustomFallback(res, err, req.log, 'request-account-deletion error', 'Lỗi hệ thống, vui lòng thử lại sau');
@@ -308,7 +308,7 @@ exports.requestAccountDeletion = async (req, res) => {
 
 exports.requestAccountRecovery = async (req, res) => {
   try {
-    const result = await accountDeletionService.requestAccountRecovery(req.body.email);
+    const result = await accountDeletionService.requestAccountRecovery(req.body.email, req.ip);
     res.json(result);
   } catch (err) {
     handleWithCustomFallback(res, err, req.log, 'request-account-recovery error', 'Lỗi hệ thống, vui lòng thử lại sau');
@@ -317,7 +317,7 @@ exports.requestAccountRecovery = async (req, res) => {
 
 exports.verifyAccountRecovery = async (req, res) => {
   try {
-    const result = await accountDeletionService.verifyAccountRecovery(req.body.email, req.body.otp);
+    const result = await accountDeletionService.verifyAccountRecovery(req.body.email, req.body.otp, req.ip);
     res.json(result);
   } catch (err) {
     handleWithCustomFallback(res, err, req.log, 'verify-account-recovery error', 'Lỗi xác thực OTP, vui lòng thử lại');
@@ -326,7 +326,7 @@ exports.verifyAccountRecovery = async (req, res) => {
 
 exports.resetPassword = async (req, res) => {
   try {
-    const result = await authService.resetPassword(req.body);
+    const result = await authService.resetPassword(req.body, req.app.get('socketio'));
     res.json(result);
   } catch (err) {
     handleWithCustomFallback(res, err, req.log, 'reset-password error', 'Lỗi đặt lại mật khẩu, vui lòng thử lại');
@@ -387,7 +387,7 @@ exports.removePushSubscription = async (req, res) => {
 
 exports.logout = async (req, res) => {
   try {
-    const result = await authService.logout(req.user, req.deviceId);
+    const result = await authService.logout(req.user, req.deviceId, req.app.get('socketio'));
     clearAuthCookie(res);
     res.json(result);
   } catch (err) {

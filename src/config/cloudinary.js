@@ -108,8 +108,17 @@ const deleteCloudinaryImage = async (url) => {
   }
 };
 
+// Xóa ảnh vừa tải lên nếu request kết thúc bằng lỗi, tránh ảnh mồ côi trên Cloudinary.
+const cleanupUploadOnError = (req, res, next) => {
+  res.on('finish', () => {
+    if (res.statusCode >= 400 && req.file?.path) deleteCloudinaryImage(req.file.path);
+  });
+  next();
+};
+
 module.exports = {
   cloudinary,
+  cleanupUploadOnError,
   uploadAvatar,
   uploadCover,
   uploadRoomAvatar,

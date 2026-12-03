@@ -7,6 +7,7 @@ const senderKeyDistributionSchema = new mongoose.Schema({
   senderUser:     { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   senderDeviceId: { type: String, required: true },
   encryptedKeys:  { type: Map, of: String, default: {} }, // Map: recipientDeviceId -> RSA-wrapped Sender Key (base64)
+  signature:      { type: String, required: true }, // ECDSA của thiết bị gửi trên senderKeyDistributionBytes()
 }, { timestamps: true });
 
 senderKeyDistributionSchema.index({ room: 1, epoch: 1, senderDeviceId: 1 }, { unique: true });

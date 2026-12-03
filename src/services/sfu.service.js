@@ -7,6 +7,7 @@
 const mediasoupConfig = require('../config/mediasoup');
 
 const MAX_PARTICIPANTS_PER_ROOM = 20;
+const MAX_TRANSPORTS_PER_PEER = 2; // 1 gửi + 1 nhận
 
 // roomId(string) -> { router, creating: Promise|null, peers: Map<socketId, Peer> }
 // Peer = { userId, transports: Map<transportId, Transport>, producers: Map<producerId, Producer>,
@@ -21,6 +22,9 @@ class RoomNotFoundError extends Error {
 }
 class PeerNotFoundError extends Error {
   constructor() { super('Không tìm thấy phiên trong cuộc gọi'); this.code = 'PEER_NOT_FOUND'; }
+}
+class TransportLimitError extends Error {
+  constructor() { super('Đã đạt giới hạn kết nối media của phiên này'); this.code = 'TRANSPORT_LIMIT'; }
 }
 class ScreenShareBusyError extends Error {
   constructor() { super('Đã có người khác đang chia sẻ màn hình'); this.code = 'SCREEN_SHARE_BUSY'; }
@@ -41,6 +45,8 @@ function getOrCreateRoom(roomId) {
     room.router = await worker.createRouter({ mediaCodecs: mediasoupConfig.MEDIA_CODECS });
     return room.router;
   })();
+  // Tạo Router lỗi thì bỏ entry để lần join sau thử lại, không kẹt Promise rejected.
+  room.creating.catch(() => { if (rooms.get(roomId) === room) rooms.delete(roomId); });
   return room;
 }
 
@@ -84,6 +90,7 @@ async function joinRoom(roomId, socketId, userId, username) {
 async function createWebRtcTransport(roomId, socketId, { listenIp, announcedIp } = {}) {
   const room = getRoom(roomId);
   const peer = getPeer(room, socketId);
+  if (peer.transports.size >= MAX_TRANSPORTS_PER_PEER) throw new TransportLimitError();
 
   const transport = await room.router.createWebRtcTransport({
     listenIps: [{ ip: listenIp || '0.0.0.0', announcedIp: announcedIp || undefined }],
@@ -95,7 +102,10 @@ async function createWebRtcTransport(roomId, socketId, { listenIp, announcedIp }
   peer.transports.set(transport.id, transport);
 
   transport.on('dtlsstatechange', (state) => {
-    if (state === 'closed' || state === 'failed') transport.close();
+    if (state === 'closed' || state === 'failed') {
+      transport.close();
+      peer.transports.delete(transport.id);
+    }
   });
 
   return {
@@ -231,6 +241,7 @@ module.exports = {
   RoomNotFoundError,
   PeerNotFoundError,
   ScreenShareBusyError,
+  TransportLimitError,
   joinRoom,
   createWebRtcTransport,
   connectTransport,

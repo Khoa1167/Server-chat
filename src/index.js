@@ -13,6 +13,7 @@ const { initWorkers, closeWorkers } = require('./config/mediasoup');
 const logger = require('./config/logger');
 const pinoHttp = require('pino-http');
 const sendServerError = require('./utils/sendServerError');
+const AppError = require('./utils/AppError');
 const { cleanupExpiredTransfers } = require('./services/deviceLink.service');
 const { cleanupExpiredAttachments } = require('./services/attachments.service');
 const { purgeExpiredAccountDeletions } = require('./services/accountDeletion.service');
@@ -21,11 +22,15 @@ const { syncCapabilityCatalog } = require('./services/aiPermission.service');
 const app = express();
 const server = http.createServer(app);
 app.disable('x-powered-by');
+// Query chỉ gồm chuỗi; key lặp lấy giá trị cuối để không sinh mảng làm hỏng .trim()/so sánh.
+app.set('query parser', (str) => Object.fromEntries(new URLSearchParams(str)));
 
 // req.ip đọc đúng IP thật sau reverse proxy — chỉ bật khi thật sự có đúng số hop proxy (TRUST_PROXY_HOPS), bật sai sẽ cho giả mạo IP qua X-Forwarded-For.
 const trustProxyHops = parseInt(process.env.TRUST_PROXY_HOPS || '0', 10);
 if (trustProxyHops > 0) {
   app.set('trust proxy', trustProxyHops);
+} else if (process.env.NODE_ENV === 'production') {
+  logger.warn('TRUST_PROXY_HOPS chưa đặt: nếu chạy sau reverse proxy, rate limit theo IP sẽ dùng chung IP của proxy');
 }
 
 const clientOrigins = process.env.CLIENT_URL
@@ -46,7 +51,7 @@ initWorkers().catch(err => {
 });
 
 // Middleware
-app.use(cors({ origin: clientOrigins, credentials: true }));
+app.use(cors({ origin: clientOrigins, credentials: true, exposedHeaders: ['X-CSRF-Token'] }));
 // Log có cấu trúc mỗi request (req.id để trace xuyên suốt 1 request qua nhiều dòng log) — bỏ qua
 // '/health' để không rác log mỗi lần Docker healthcheck gọi (mỗi vài giây).
 app.use(pinoHttp({
@@ -69,6 +74,12 @@ app.use(verifyCsrf);
 // Security headers
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 });
 
@@ -107,6 +118,15 @@ app.get('/health', (req, res) => {
 
 // Global error handler — bắt lỗi Express 5 forward qua next(err), đi qua sendServerError thay vì default handler. Phải đăng ký sau mọi route.
 app.use((err, req, res, next) => {
+  if (err instanceof AppError) return res.status(err.statusCode).json({ message: err.message, ...err.extra });
+  if (err.name === 'MulterError') {
+    return res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ message: 'Tệp tải lên không hợp lệ' });
+  }
+  if (err.code === 11000) return res.status(409).json({ message: 'Dữ liệu đã tồn tại' });
+  const status = err.status || err.statusCode;
+  if (Number.isInteger(status) && status >= 400 && status < 500) {
+    return res.status(status).json({ message: 'Yêu cầu không hợp lệ' });
+  }
   sendServerError(res, err);
 });
 

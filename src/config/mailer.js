@@ -1,6 +1,8 @@
 // Gửi email qua HTTP API Brevo thay vì SMTP — nhiều PaaS chặn outbound port SMTP, HTTPS thì không.
 const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
 
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+
 const sendBrevoEmail = async ({ to, subject, html, senderName = 'Chat App' }) => {
   const res = await fetch(BREVO_API_URL, {
     method: 'POST',
@@ -100,7 +102,7 @@ const sendEmailChangeNoticeEmail = async (oldEmail, newEmail) => {
       <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px; border: 1px solid #e0e0e0; border-radius: 12px;">
         <h2 style="color: #dd6b20; margin-bottom: 8px;">Chat App Security</h2>
         <h3 style="color: #2d3748; margin-top: 0;">Cảnh báo thay đổi Email tài khoản</h3>
-        <p style="color: #444; margin-bottom: 16px;">Tài khoản của bạn vừa khởi tạo yêu cầu thay đổi địa chỉ email liên kết từ <strong>${oldEmail}</strong> sang <strong>${newEmail}</strong>.</p>
+        <p style="color: #444; margin-bottom: 16px;">Tài khoản của bạn vừa khởi tạo yêu cầu thay đổi địa chỉ email liên kết từ <strong>${escapeHtml(oldEmail)}</strong> sang <strong>${escapeHtml(newEmail)}</strong>.</p>
         <p style="color: #e53e3e; font-size: 14px; font-weight: bold;">Nếu bạn không phải là người thực hiện hành động này, ai đó có thể đang cố đổi email của bạn. Vui lòng đổi mật khẩu ngay lập tức!</p>
         <hr style="border: none; border-top: 1px solid #e0e0e0; margin: 24px 0;">
         <p style="color: #aaa; font-size: 12px;">Email thông báo bảo mật tự động từ Chat App.</p>

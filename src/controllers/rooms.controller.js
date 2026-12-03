@@ -221,8 +221,8 @@ exports.declineInvite = async (req, res) => {
 exports.distributeSenderKey = async (req, res) => {
   try {
     const io = req.app.get('socketio');
-    const { epoch, senderDeviceId, encryptedKeys } = req.body;
-    const doc = await roomsService.distributeSenderKey(req.params.id, req.user, { epoch, senderDeviceId, encryptedKeys }, io);
+    const { epoch, senderDeviceId, encryptedKeys, signature } = req.body;
+    const doc = await roomsService.distributeSenderKey(req.params.id, req.user, { epoch, senderDeviceId, encryptedKeys, signature }, io);
     res.status(201).json(doc);
   } catch (err) {
     handleError(res, err);

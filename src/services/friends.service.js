@@ -151,20 +151,27 @@ async function notifyFriendshipParties(io, senderId, receiverId, event, payload)
 // Lấy phòng DM giữa 2 người, tự tạo nếu chưa có — dùng chung cho acceptFriendRequest và getDmRoom.
 async function getOrCreateDmRoom(userId1, userId2, createdBy) {
   if (await isBlocked(userId1, userId2)) throw new AppError('Không thể mở đoạn chat này', 403);
-  const existing = await Room.findOne({
-    isDM: true,
-    members: { $all: [userId1, userId2] },
-  });
+  const dmKey = [String(userId1), String(userId2)].sort().join(':');
+  const existing = await Room.findOne({ dmKey });
   if (existing) return { room: existing, created: false };
 
-  const room = await Room.create({
-    name: `dm_${userId1}_${userId2}`,
-    isDM: true,
-    isPrivate: true,
-    members: [userId1, userId2],
-    createdBy,
-  });
-  return { room, created: true };
+  try {
+    const room = await Room.create({
+      name: `dm_${userId1}_${userId2}`,
+      isDM: true,
+      isPrivate: true,
+      dmKey,
+      members: [userId1, userId2],
+      createdBy,
+    });
+    return { room, created: true };
+  } catch (err) {
+    // Hai request tạo cùng lúc: bên thua dùng phòng bên thắng vừa tạo.
+    if (err.code !== 11000) throw err;
+    const room = await Room.findOne({ dmKey });
+    if (!room) throw err;
+    return { room, created: false };
+  }
 }
 
 async function acceptFriendRequest(friendshipId, currentUserId, io) {
@@ -282,15 +289,11 @@ async function getDmRoom(currentUserId, targetUserId, io) {
   const dmRoom = dmRoomDoc.toObject({ flattenMaps: true });
   dmRoom.members = dmRoom.members.map(maskDmMemberPresence);
 
-  // Chỉ cần báo real-time cho ĐỐI PHƯƠNG khi phòng vừa mới tạo — người gọi API này nhận thẳng
-  // dmRoom qua response, không cần tự báo lại cho chính mình (giống mẫu ở acceptFriendRequest).
+  // Phòng vừa tạo: báo cho cả hai người (mọi thiết bị) để danh sách chat cập nhật ngay.
   if (created && io) {
-    const allSockets = await io.fetchSockets();
-    allSockets.forEach(s => {
-      if (s.data.user && s.data.user._id.toString() === targetUserId.toString()) {
-        s.join(dmRoom._id.toString());
-        s.emit('room:added', dmRoom);
-      }
+    [currentUserId, targetUserId].forEach(id => {
+      io.in(`user:${id}`).socketsJoin(dmRoom._id.toString());
+      io.to(`user:${id}`).emit('room:added', dmRoom);
     });
   }
 

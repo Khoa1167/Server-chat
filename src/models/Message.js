@@ -22,6 +22,8 @@ const messageSchema = new mongoose.Schema({
   senderDeviceId: { type: String, default: null },
   epoch:          { type: Number, default: null },
   // key = userId, value = phiếu bầu đã mã hóa E2EE. Server chỉ biết ai đã bỏ phiếu, không biết lựa chọn.
+  // UUID client tạo trước khi mã hóa; là AAD của bản mã nên server không đổi chỗ được giữa các tin.
+  clientMsgId: { type: String, required: true },
   pollVotes: { type: Map, of: mongoose.Schema.Types.Mixed, default: () => new Map() },
   // Tin nhắn tự hủy — expires:0 tạo TTL index, MongoDB tự xóa document đúng lúc expiresAt (quét ~60s/lần).
   expiresAt: { type: Date, default: null, expires: 0 },

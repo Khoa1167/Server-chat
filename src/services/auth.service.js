@@ -65,6 +65,13 @@ const generateOTP = () =>
 const hashOTP = (otp) =>
   crypto.createHash('sha256').update(otp).digest('hex');
 
+// OTP người dùng nhập phải là chuỗi 6 chữ số; trả về bản đã trim.
+function requireOtp(otp) {
+  const value = typeof otp === 'string' ? otp.trim() : '';
+  if (!/^\d{6}$/.test(value)) throw new AppError('Mã OTP không hợp lệ', 400);
+  return value;
+}
+
 // Chống spam OTP đốt hạn ngạch email (Brevo free tier 300/ngày) — 3 lớp: theo IP, theo email đích,
 // và ngân sách toàn hệ thống/ngày dùng chung 1 bộ đếm (chặn botnet rải nhiều IP/email).
 const NS_SEND_OTP_IP = 'send-otp-ip';
@@ -178,7 +185,7 @@ async function verifyRegisterOtp({ email, otp }) {
     throw new AppError('Quá nhiều lần nhập sai, vui lòng đăng ký lại', 400);
   }
 
-  const hashedInputOtp = hashOTP(otp.trim());
+  const hashedInputOtp = hashOTP(requireOtp(otp));
   if (pending.otp !== hashedInputOtp) {
     pending.attempts += 1;
     await pending.save();
@@ -248,6 +255,8 @@ async function setNickname(user, nickname) {
 
 // Chống brute-force đăng nhập: tối đa 5 lần sai / 15 phút, tính theo username
 const NS_LOGIN = 'login';
+const NS_LOGIN_IP = 'login-ip';
+const NS_LOGIN_ACCOUNT = 'login-account';
 const NS_MFA_LOGIN = 'mfa-login';
 const NS_MFA_LOGIN_IP = 'mfa-login-ip';
 const NS_TOTP_MANAGEMENT_PASSWORD = 'totp-management-password';
@@ -283,6 +292,21 @@ async function consumeSecondFactor(user, value) {
     { $pull: { totpRecoveryCodes: storedHash } }
   );
   return result.modifiedCount === 1;
+}
+
+const NS_ACCOUNT_PASSWORD = 'account-password';
+
+// Xác nhận mật khẩu hiện tại cho thao tác quản lý tài khoản, khóa tạm khi sai quá nhiều lần.
+async function assertCurrentPassword(user, password) {
+  if (typeof password !== 'string' || !password) throw new AppError('Vui lòng nhập mật khẩu hiện tại', 400);
+  const key = user._id.toString();
+  const lock = await checkLock(NS_ACCOUNT_PASSWORD, key);
+  if (lock.locked) throw new AppError(`Bạn đã nhập sai mật khẩu quá nhiều lần. Thử lại sau ${lock.waitMinutes} phút.`, 429);
+  if (!(await user.comparePassword(password))) {
+    await recordFailure(NS_ACCOUNT_PASSWORD, key);
+    throw new AppError('Mật khẩu hiện tại không đúng', 401);
+  }
+  await clearFailures(NS_ACCOUNT_PASSWORD, key);
 }
 
 async function verifyMfaPassword(userId, password) {
@@ -327,12 +351,13 @@ async function finishSecurityChange(io, userId, revokedDeviceIds) {
   if (!revokedDeviceIds.length) return;
   await rotateDmSenderKeyEpochsForUser(userId, io);
   triggerDebouncedKeyChanged(io, userId);
+  disconnectDevices(io, userId, revokedDeviceIds);
+}
+
+// Ngắt socket đang mở của các thiết bị vừa mất quyền (token/thiết bị bị thu hồi).
+function disconnectDevices(io, userId, deviceIds) {
   if (!io) return;
-  const revoked = new Set(revokedDeviceIds);
-  const sockets = await io.fetchSockets();
-  sockets
-    .filter(socket => socket.data.user?._id.toString() === userId.toString() && revoked.has(socket.data.deviceId))
-    .forEach(socket => socket.disconnect(true));
+  deviceIds.forEach(deviceId => io.in(`device:${userId}:${deviceId}`).disconnectSockets(true));
 }
 
 async function login({ username, password, turnstileToken }, ip, userAgent, log) {
@@ -344,8 +369,15 @@ async function login({ username, password, turnstileToken }, ip, userAgent, log)
     throw new AppError('Xác minh CAPTCHA thất bại, vui lòng thử lại', 400);
   }
 
-  const lock = await checkLock(NS_LOGIN, username);
-  if (lock.locked) {
+  // Khóa theo cặp username+IP (người lạ không khóa được chủ tài khoản), kèm trần theo IP
+  // (chống dò nhiều tài khoản) và trần cao theo tài khoản (chống brute-force phân tán).
+  const accountKey = username.trim().toLowerCase();
+  const loginKey = `${accountKey}|${ip}`;
+  const locks = await Promise.all([
+    checkLock(NS_LOGIN, loginKey), checkLock(NS_LOGIN_IP, ip), checkLock(NS_LOGIN_ACCOUNT, accountKey),
+  ]);
+  const lock = locks.find(l => l.locked);
+  if (lock) {
     throw new AppError(`Tài khoản tạm thời bị khóa đăng nhập do nhập sai mật khẩu quá nhiều lần. Thử lại sau ${lock.waitMinutes} phút.`, 429);
   }
 
@@ -359,11 +391,15 @@ async function login({ username, password, turnstileToken }, ip, userAgent, log)
 
   const user = await User.findOne({ username });
   if (!user || !(await user.comparePassword(password))) {
-    await recordFailure(NS_LOGIN, username);
+    await Promise.all([
+      recordFailure(NS_LOGIN, loginKey),
+      recordFailure(NS_LOGIN_IP, ip, { maxAttempts: 30 }),
+      recordFailure(NS_LOGIN_ACCOUNT, accountKey, { maxAttempts: 50 }),
+    ]);
     if (user) recordLoginHistory(user._id, false);
     throw new AppError('Sai tên tài khoản hoặc mật khẩu', 401);
   }
-  await clearFailures(NS_LOGIN, username);
+  await clearFailures(NS_LOGIN, loginKey);
 
   if (user.isBanned) {
     recordLoginHistory(user._id, false);
@@ -827,9 +863,7 @@ async function requestEmailChange(currentUser, { currentPassword, newEmail }, lo
   }
 
   const user = await User.findById(currentUser._id);
-  const isMatch = await user.comparePassword(currentPassword);
-  if (!isMatch)
-    throw new AppError('Mật khẩu hiện tại không đúng', 401);
+  await assertCurrentPassword(user, currentPassword);
 
   const emailExists = await User.findOne({ emailHash: { $in: hashBlindIndexAllKeys(lowerNewEmail) } });
   if (emailExists)
@@ -898,7 +932,7 @@ async function verifyEmailChange(currentUser, { newEmail, otp }) {
     throw new AppError('Quá nhiều lần nhập sai mã OTP, vui lòng thực hiện lại', 400);
   }
 
-  const hashedInputOtp = hashOTP(otp.trim());
+  const hashedInputOtp = hashOTP(requireOtp(otp));
   if (record.otp !== hashedInputOtp) {
     record.attempts += 1;
     await record.save();
@@ -924,7 +958,7 @@ async function verifyEmailChange(currentUser, { newEmail, otp }) {
   return { message: 'Đổi email thành công!', user: updatedUser };
 }
 
-async function changePassword(currentUser, { currentPassword, newPassword }) {
+async function changePassword(currentUser, { currentPassword, newPassword }, io) {
   if (!currentPassword || !newPassword)
     throw new AppError('Vui lòng nhập đầy đủ thông tin', 400);
   if (!isValidPassword(newPassword))
@@ -939,13 +973,12 @@ async function changePassword(currentUser, { currentPassword, newPassword }) {
   }
 
   const user = await User.findById(currentUser._id);
-  const isMatch = await user.comparePassword(currentPassword);
-  if (!isMatch)
-    throw new AppError('Mật khẩu hiện tại không đúng', 401);
+  await assertCurrentPassword(user, currentPassword);
 
   user.password = newPassword; // sẽ tự hash qua pre('save')
   user.passwordChangeRequestedAt = new Date();
   await user.save();
+  io?.in(`user:${user._id}`).disconnectSockets(true);
 
   return { message: 'Đổi mật khẩu thành công' };
 }
@@ -958,6 +991,14 @@ function checkAvatarCooldown(currentUser) {
       throw new AppError(`Bạn chỉ có thể đổi ảnh đại diện sau ${hoursLeft} giờ nữa`, 400);
     }
   }
+}
+
+// Kiểm tra cooldown + rate limit trước khi multer tải ảnh hồ sơ lên Cloudinary.
+async function assertProfileImageUploadAllowed(currentUser, kind) {
+  const limit = await checkRateWindow('profile-image-upload', currentUser._id.toString(), { maxCount: 10, windowMs: 60 * 60 * 1000 });
+  if (limit.limited) throw new AppError('Bạn tải ảnh quá nhiều lần, vui lòng thử lại sau.', 429);
+  if (kind === 'avatar') checkAvatarCooldown(currentUser);
+  else checkCoverCooldown(currentUser);
 }
 
 async function updateAvatar(currentUser, file) {
@@ -1149,7 +1190,7 @@ async function verifyResetOtp({ email, otp }) {
     throw new AppError('Quá nhiều lần nhập sai mã OTP, vui lòng thực hiện lại từ đầu', 400);
   }
 
-  const hashedInputOtp = hashOTP(otp.trim());
+  const hashedInputOtp = hashOTP(requireOtp(otp));
   if (record.otp !== hashedInputOtp) {
     record.attempts += 1;
     await record.save();
@@ -1169,7 +1210,7 @@ async function verifyResetOtp({ email, otp }) {
   return { message: 'Xác thực OTP thành công', resetToken };
 }
 
-async function resetPassword({ email, resetToken, newPassword }) {
+async function resetPassword({ email, resetToken, newPassword }, io) {
   const lowerEmail = normalizeEmail(email);
   if (!lowerEmail || !resetToken || !newPassword)
     throw new AppError('Vui lòng điền đầy đủ thông tin', 400);
@@ -1212,6 +1253,7 @@ async function resetPassword({ email, resetToken, newPassword }) {
 
   user.password = newPassword; // sẽ tự hash trong userSchema.pre('save')
   await user.save();
+  io?.in(`user:${user._id}`).disconnectSockets(true);
 
   await PasswordReset.deleteOne({ email: lowerEmail });
 
@@ -1261,12 +1303,34 @@ function isValidRsaJwk(publicKey) {
   }
 }
 
-async function registerOrRenewDevice(currentUser, { deviceId, e2eeKeyId, publicKey, deviceName, currentPassword }, io) {
-  if (!deviceId || !publicKey || !currentPassword) {
-    throw new AppError('Vui lòng cung cấp đầy đủ deviceId, publicKey và mật khẩu xác nhận', 400);
+// Khóa ký thiết bị: JWK public ECDSA P-256, không chứa phần private.
+function isValidSigningJwk(signingPublicKey) {
+  if (typeof signingPublicKey !== 'string' || signingPublicKey.length > 1000) return false;
+  try {
+    const jwk = JSON.parse(signingPublicKey);
+    return jwk?.kty === 'EC' && jwk.crv === 'P-256' && typeof jwk.x === 'string' && typeof jwk.y === 'string' && !jwk.d;
+  } catch {
+    return false;
+  }
+}
+
+async function registerOrRenewDevice(currentUser, { deviceId, e2eeKeyId, publicKey, signingPublicKey, deviceName, currentPassword }, io) {
+  if (!deviceId || !publicKey || !signingPublicKey || !currentPassword) {
+    throw new AppError('Vui lòng cung cấp đầy đủ deviceId, publicKey, signingPublicKey và mật khẩu xác nhận', 400);
+  }
+  if (typeof deviceId !== 'string' || !/^[\w-]{8,128}$/.test(deviceId)
+    || (e2eeKeyId !== undefined && e2eeKeyId !== null && (typeof e2eeKeyId !== 'string' || !/^[\w-]{8,128}$/.test(e2eeKeyId)))) {
+    throw new AppError('deviceId không hợp lệ', 400);
   }
   if (!isValidRsaJwk(publicKey)) {
     throw new AppError('publicKey không đúng định dạng JWK (RSA-OAEP)', 400);
+  }
+  if (!isValidSigningJwk(signingPublicKey)) {
+    throw new AppError('signingPublicKey không đúng định dạng JWK (ECDSA P-256)', 400);
+  }
+  // deviceId định danh mailbox/Sender Key nên phải duy nhất toàn hệ thống.
+  if (await User.exists({ _id: { $ne: currentUser._id }, 'devices.deviceId': deviceId })) {
+    throw new AppError('deviceId đã được sử dụng', 409);
   }
 
   const userId = currentUser._id.toString();
@@ -1330,6 +1394,7 @@ async function registerOrRenewDevice(currentUser, { deviceId, e2eeKeyId, publicK
           deviceId,
           e2eeKeyId: e2eeKeyId || deviceId,
           publicKey,
+          signingPublicKey,
           deviceName: deviceName || 'Unknown Device',
           tokenHash,
           isRevoked: false,
@@ -1342,13 +1407,14 @@ async function registerOrRenewDevice(currentUser, { deviceId, e2eeKeyId, publicK
         existingDevice.isRevoked = false;
         existingDevice.revokedAt = null;
         existingDevice.publicKey = publicKey;
+        existingDevice.signingPublicKey = signingPublicKey;
         existingDevice.deviceName = deviceName || existingDevice.deviceName;
         existingDevice.tokenHash = tokenHash;
         existingDevice.lastActiveAt = new Date();
         shouldEmitThisTry = true;
       } else {
         // Nhánh 3: Device tồn tại và isRevoked === false (Active Device)
-        if (existingDevice.publicKey === publicKey) {
+        if (existingDevice.publicKey === publicKey && existingDevice.signingPublicKey === signingPublicKey) {
           // Case 3a: gia hạn token bình thường — token opaque cũ bị thay hẳn, không song song với token mới.
           const renewLimit = await checkRateWindow(NS_DEVICE_RENEWAL, userId, { maxCount: 30, windowMs: 3600000 });
           if (renewLimit.limited) {
@@ -1363,6 +1429,7 @@ async function registerOrRenewDevice(currentUser, { deviceId, e2eeKeyId, publicK
         } else {
           // Case 3b: Key Rotation / Mất Storage (publicKey khác cũ)
           existingDevice.publicKey = publicKey;
+          existingDevice.signingPublicKey = signingPublicKey;
           if (deviceName) existingDevice.deviceName = deviceName;
           existingDevice.tokenHash = tokenHash;
           existingDevice.lastActiveAt = new Date();
@@ -1454,6 +1521,7 @@ async function revokeDevice(currentUser, deviceId, currentPassword, io) {
   await currentUser.save();
   await pushSubscriptions.removePushSubscription(currentUser._id, deviceId);
 
+  disconnectDevices(io, currentUser._id, [deviceId]);
   await rotateDmSenderKeyEpochsForUser(currentUser._id, io);
   triggerDebouncedKeyChanged(io, currentUser._id);
 
@@ -1469,13 +1537,14 @@ function listDevices(currentUser, includeRevoked) {
 }
 
 // Logout: thu hồi token hiện tại (xóa tokenHash của thiết bị) — khác revokeDevice, không xóa hẳn thiết bị.
-async function logout(currentUser, deviceId) {
+async function logout(currentUser, deviceId, io) {
   if (deviceId) {
     const device = currentUser.devices.find(d => d.deviceId === deviceId);
     if (device) {
       device.tokenHash = null;
       await currentUser.save();
       await pushSubscriptions.removePushSubscription(currentUser._id, deviceId);
+      disconnectDevices(io, currentUser._id, [deviceId]);
     }
   }
   // Bootstrap token (chưa đăng ký thiết bị, hạn sẵn 15 phút) — không có gì để thu hồi thêm
@@ -1486,6 +1555,8 @@ const registerPushSubscription = (userId, deviceId, token) => pushSubscriptions.
 const removePushSubscription = (userId, deviceId) => pushSubscriptions.removePushSubscription(userId, deviceId);
 
 module.exports = {
+  assertCurrentPassword,
+  assertProfileImageUploadAllowed,
   generateOTP,
   hashOTP,
   sendRegisterOtp,

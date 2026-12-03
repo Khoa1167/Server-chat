@@ -3,6 +3,7 @@ const User = require('../models/User');
 const Room = require('../models/Room');
 const { hashDeviceToken } = require('../utils/auth/deviceToken');
 const logger = require('../config/logger');
+const { stripMongoOperators } = require('../middleware/sanitize');
 
 const registerMessageHandlers = require('./handlers/message.handler');
 const registerRoomHandlers = require('./handlers/room.handler');
@@ -44,22 +45,30 @@ const setupSocket = (io) => {
       logger.error({ err, userId }, `Socket error từ ${socket.user.username}`);
     });
 
-    // presence.handler tự đánh dấu online + broadcast trước khi đăng ký disconnect — giữ đúng
-    // thứ tự gốc (online trước, join room sau) dù giờ tách file.
-    await registerPresenceHandlers(io, socket);
+    // Lọc toán tử Mongo khỏi mọi payload socket, giống middleware HTTP.
+    socket.use((packet, next) => { packet.slice(1).forEach(stripMongoOperators); next(); });
 
-    // Join tất cả room của user — mọi handler bên dưới (message, room...) đều cần socket đã
-    // join sẵn để io.to(roomId).emit(...) tới được đúng người.
-    const rooms = await Room.find({ members: userId });
-    rooms.forEach(r => {
-      socket.join(r._id.toString());
-      logger.debug(`🟢 ${socket.user.username} joined socket room: ${r._id}`);
-    });
+    // Room riêng theo user/thiết bị: dùng để gửi đích danh và ngắt socket khi thu hồi.
+    socket.join(`user:${userId}`);
+    socket.join(`device:${userId}:${socket.data.deviceId}`);
 
-    registerMessageHandlers(io, socket);
-    registerRoomHandlers(io, socket);
-    registerCallHandlers(io, socket);
-    registerGroupCallHandlers(io, socket);
+    try {
+      await registerPresenceHandlers(io, socket);
+
+      // Join tất cả room của user — mọi handler bên dưới (message, room...) đều cần socket đã
+      // join sẵn để io.to(roomId).emit(...) tới được đúng người.
+      const rooms = await Room.find({ members: userId }).select('_id');
+      if (!socket.connected) return;
+      rooms.forEach(r => socket.join(r._id.toString()));
+
+      registerMessageHandlers(io, socket);
+      registerRoomHandlers(io, socket);
+      registerCallHandlers(io, socket);
+      registerGroupCallHandlers(io, socket);
+    } catch (err) {
+      logger.error({ err, userId }, 'Lỗi khởi tạo kết nối socket');
+      socket.disconnect(true);
+    }
   });
 };
 

@@ -19,6 +19,8 @@ function issueCsrfCookie(req, res, next) {
     res.cookie(CSRF_COOKIE_NAME, token, { httpOnly: false, secure: isSecure, sameSite: 'lax', path: '/' });
     req.cookies = { ...req.cookies, [CSRF_COOKIE_NAME]: token };
   }
+  // Client native/khác origin không đọc được cookie qua document.cookie nên nhận token qua header.
+  res.setHeader('X-CSRF-Token', req.cookies[CSRF_COOKIE_NAME]);
   next();
 }
 

@@ -8,7 +8,7 @@ const redisClient = redisUrl ? new Redis(redisUrl) : null;
 
 if (redisClient) {
   redisClient.on('error', (err) => logger.error({ err }, '[Redis] Lỗi kết nối'));
-  redisClient.on('connect', () => logger.info(`🔴 Đã kết nối Redis: ${redisUrl}`));
+  redisClient.on('connect', () => logger.info('🔴 Đã kết nối Redis'));
 }
 
 module.exports = redisClient;

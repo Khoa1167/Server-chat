@@ -29,7 +29,7 @@ module.exports = function registerGroupCallHandlers(io, socket) {
   socket.on('call:group-join', async (payload, ack) => {
     try {
       const { roomId } = payload || {};
-      if (!isValidRoomId(roomId)) return;
+      if (!isValidRoomId(roomId)) return ack?.({ error: 'invalid' });
 
       const limit = await checkRateWindow(NS_GROUP_CALL_JOIN, userId.toString(), { maxCount: 10, windowMs: 30000 });
       if (limit.limited) return ack?.({ error: 'rate_limited' });
@@ -53,6 +53,7 @@ module.exports = function registerGroupCallHandlers(io, socket) {
       });
     } catch (err) {
       if (err.code === 'ROOM_FULL') return ack?.({ error: 'room_full' });
+      ack?.({ error: err.code === 'TRANSPORT_LIMIT' ? 'transport_limit' : 'failed' });
       sendSocketError(socket, err);
     }
   });
@@ -60,13 +61,14 @@ module.exports = function registerGroupCallHandlers(io, socket) {
   socket.on('call:group-create-transport', async (payload, ack) => {
     try {
       const { roomId } = payload || {};
-      if (!isValidRoomId(roomId) || !joinedRoomIds.has(roomId)) return;
+      if (!isValidRoomId(roomId) || !joinedRoomIds.has(roomId)) return ack?.({ error: 'invalid' });
 
       const params = await sfu.createWebRtcTransport(roomId, socket.id, {
         announcedIp: process.env.MEDIASOUP_ANNOUNCED_IP,
       });
       ack?.(params);
     } catch (err) {
+      ack?.({ error: err.code === 'TRANSPORT_LIMIT' ? 'transport_limit' : 'failed' });
       sendSocketError(socket, err);
     }
   });
@@ -74,12 +76,13 @@ module.exports = function registerGroupCallHandlers(io, socket) {
   socket.on('call:group-connect-transport', async (payload, ack) => {
     try {
       const { roomId, transportId, dtlsParameters } = payload || {};
-      if (!isValidRoomId(roomId) || !joinedRoomIds.has(roomId)) return;
-      if (!isNonEmptyString(transportId) || !isBoundedObject(dtlsParameters)) return;
+      if (!isValidRoomId(roomId) || !joinedRoomIds.has(roomId)) return ack?.({ error: 'invalid' });
+      if (!isNonEmptyString(transportId) || !isBoundedObject(dtlsParameters)) return ack?.({ error: 'invalid' });
 
       await sfu.connectTransport(roomId, socket.id, transportId, dtlsParameters);
       ack?.({ ok: true });
     } catch (err) {
+      ack?.({ error: err.code === 'TRANSPORT_LIMIT' ? 'transport_limit' : 'failed' });
       sendSocketError(socket, err);
     }
   });
@@ -87,14 +90,15 @@ module.exports = function registerGroupCallHandlers(io, socket) {
   socket.on('call:group-produce', async (payload, ack) => {
     try {
       const { roomId, transportId, kind, rtpParameters } = payload || {};
-      if (!isValidRoomId(roomId) || !joinedRoomIds.has(roomId)) return;
-      if (!isNonEmptyString(transportId) || !isValidMediaKind(kind) || !isBoundedObject(rtpParameters)) return;
+      if (!isValidRoomId(roomId) || !joinedRoomIds.has(roomId)) return ack?.({ error: 'invalid' });
+      if (!isNonEmptyString(transportId) || !isValidMediaKind(kind) || !isBoundedObject(rtpParameters)) return ack?.({ error: 'invalid' });
 
       const producerId = await sfu.produce(roomId, socket.id, transportId, kind, rtpParameters);
       ack?.({ id: producerId });
 
       socket.to(roomId).emit('call:group-new-producer', { producerId, kind, userId });
     } catch (err) {
+      ack?.({ error: err.code === 'TRANSPORT_LIMIT' ? 'transport_limit' : 'failed' });
       sendSocketError(socket, err);
     }
   });
@@ -102,12 +106,13 @@ module.exports = function registerGroupCallHandlers(io, socket) {
   socket.on('call:group-consume', async (payload, ack) => {
     try {
       const { roomId, transportId, producerId, rtpCapabilities } = payload || {};
-      if (!isValidRoomId(roomId) || !joinedRoomIds.has(roomId)) return;
-      if (!isNonEmptyString(transportId) || !isNonEmptyString(producerId) || !isBoundedObject(rtpCapabilities)) return;
+      if (!isValidRoomId(roomId) || !joinedRoomIds.has(roomId)) return ack?.({ error: 'invalid' });
+      if (!isNonEmptyString(transportId) || !isNonEmptyString(producerId) || !isBoundedObject(rtpCapabilities)) return ack?.({ error: 'invalid' });
 
       const params = await sfu.consume(roomId, socket.id, transportId, producerId, rtpCapabilities);
       ack?.(params);
     } catch (err) {
+      ack?.({ error: err.code === 'TRANSPORT_LIMIT' ? 'transport_limit' : 'failed' });
       sendSocketError(socket, err);
     }
   });
@@ -115,11 +120,12 @@ module.exports = function registerGroupCallHandlers(io, socket) {
   socket.on('call:group-resume-consumer', async (payload, ack) => {
     try {
       const { roomId, consumerId } = payload || {};
-      if (!isValidRoomId(roomId) || !joinedRoomIds.has(roomId) || !isNonEmptyString(consumerId)) return;
+      if (!isValidRoomId(roomId) || !joinedRoomIds.has(roomId) || !isNonEmptyString(consumerId)) return ack?.({ error: 'invalid' });
 
       await sfu.resumeConsumer(roomId, socket.id, consumerId);
       ack?.({ ok: true });
     } catch (err) {
+      ack?.({ error: err.code === 'TRANSPORT_LIMIT' ? 'transport_limit' : 'failed' });
       sendSocketError(socket, err);
     }
   });

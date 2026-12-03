@@ -18,6 +18,7 @@ const PasskeyCredential = require('../src/models/PasskeyCredential');
 const PushSubscription = require('../src/models/PushSubscription');
 const AiConversation = require('../src/models/AiConversation');
 const AiMessage = require('../src/models/AiMessage');
+const AiPermission = require('../src/models/AiPermission');
 const cloudinary = require('../src/config/cloudinary');
 const roomsService = require('../src/services/rooms.service');
 const {
@@ -63,44 +64,65 @@ test('requestAccountDeletion reject khi sai mật khẩu', async (t) => {
 
 test('requestAccountRecovery không lộ thông tin khi email không tồn tại hoặc không chờ xóa', async (t) => {
   t.mock.method(User, 'findOne', async () => null);
-  const result = await requestAccountRecovery('unknown@example.com');
+  const result = await requestAccountRecovery('unknown@example.com', 'ip-unknown');
   assert.match(result.message, /Nếu email này/);
 });
 
 test('verifyAccountRecovery đúng OTP thì gỡ pendingDeletionAt', async (t) => {
   const user = { _id: 'u1', pendingDeletionAt: new Date(), save: async function () { return this; } };
   const otp = '123456';
-  const record = { _id: 'rec1', otp: hashOTP(otp), attempts: 0, expiresAt: new Date(Date.now() + 60000) };
+  const record = { _id: 'rec1', otp: hashOTP(otp), attempts: 1, expiresAt: new Date(Date.now() + 60000) };
   t.mock.method(User, 'findOne', async () => user);
-  t.mock.method(AccountRecovery, 'findOne', async () => record);
+  t.mock.method(AccountRecovery, 'findOneAndUpdate', async () => record);
   const deleteSpy = t.mock.method(AccountRecovery, 'deleteOne', async () => {});
 
-  const result = await verifyAccountRecovery('u1@example.com', otp);
+  const result = await verifyAccountRecovery('u1@example.com', otp, 'ip-ok');
 
   assert.equal(user.pendingDeletionAt, null);
   assert.equal(deleteSpy.mock.calls.length, 1);
   assert.match(result.message, /khôi phục/);
 });
 
-test('verifyAccountRecovery sai OTP thì tăng attempts và reject', async (t) => {
+test('verifyAccountRecovery giữ lượt thử bằng $inc atomic có điều kiện trước khi so OTP', async (t) => {
   const user = { _id: 'u1', pendingDeletionAt: new Date() };
-  const record = { _id: 'rec1', otp: hashOTP('654321'), attempts: 0, expiresAt: new Date(Date.now() + 60000), save: async function () { return this; } };
+  const record = { _id: 'rec1', otp: hashOTP('654321'), attempts: 1, expiresAt: new Date(Date.now() + 60000) };
   t.mock.method(User, 'findOne', async () => user);
-  t.mock.method(AccountRecovery, 'findOne', async () => record);
+  const update = t.mock.method(AccountRecovery, 'findOneAndUpdate', async () => record);
 
-  await assert.rejects(verifyAccountRecovery('u1@example.com', '111111'), { statusCode: 400 });
-  assert.equal(record.attempts, 1);
+  await assert.rejects(verifyAccountRecovery('u1@example.com', '111111', 'ip-wrong'), { statusCode: 400, message: /còn 4 lần/ });
+  const [filter, change] = update.mock.calls[0].arguments;
+  assert.deepEqual(filter.attempts, { $lt: 5 });
+  assert.ok(filter.expiresAt.$gt instanceof Date);
+  assert.deepEqual(change, { $inc: { attempts: 1 } });
 });
 
-test('verifyAccountRecovery hết hạn OTP thì xóa record và reject', async (t) => {
-  const user = { _id: 'u1', pendingDeletionAt: new Date() };
-  const record = { _id: 'rec1', otp: hashOTP('654321'), attempts: 0, expiresAt: new Date(Date.now() - 1000) };
-  t.mock.method(User, 'findOne', async () => user);
-  t.mock.method(AccountRecovery, 'findOne', async () => record);
-  const deleteSpy = t.mock.method(AccountRecovery, 'deleteOne', async () => {});
+test('verifyAccountRecovery hết hạn hoặc hết lượt thì reject', async (t) => {
+  t.mock.method(User, 'findOne', async () => ({ _id: 'u1', pendingDeletionAt: new Date() }));
+  t.mock.method(AccountRecovery, 'findOneAndUpdate', async () => null);
 
-  await assert.rejects(verifyAccountRecovery('u1@example.com', '654321'), { statusCode: 400 });
-  assert.equal(deleteSpy.mock.calls.length, 1);
+  await assert.rejects(verifyAccountRecovery('u1@example.com', '654321', 'ip-expired'), { statusCode: 400 });
+});
+
+test('verifyAccountRecovery từ chối OTP không phải chuỗi 6 chữ số', async () => {
+  await assert.rejects(verifyAccountRecovery('u1@example.com', 123456, 'ip-type'), { statusCode: 400 });
+  await assert.rejects(verifyAccountRecovery('u1@example.com', ['123456'], 'ip-type'), { statusCode: 400 });
+});
+
+test('requestAccountRecovery không reset attempts khi cấp mã mới', async (t) => {
+  t.mock.method(User, 'findOne', async () => ({ _id: 'u1', pendingDeletionAt: new Date(), email: null }));
+  const upsert = t.mock.method(AccountRecovery, 'findOneAndUpdate', async () => {});
+
+  await requestAccountRecovery('u1@example.com', 'ip-request');
+
+  const change = upsert.mock.calls[0].arguments[1];
+  assert.equal(change.$set.attempts, undefined);
+  assert.deepEqual(change.$setOnInsert, { attempts: 0 });
+});
+
+test('requestAccountRecovery giới hạn số lần theo email', async (t) => {
+  t.mock.method(User, 'findOne', async () => null);
+  for (let i = 0; i < 3; i += 1) await requestAccountRecovery('limit@example.com', `ip-limit-${i}`);
+  await assert.rejects(requestAccountRecovery('limit@example.com', 'ip-limit-x'), { statusCode: 429 });
 });
 
 test('purgeExpiredAccountDeletions rời nhóm thường, bỏ qua DM, ghi tombstone đúng field', async (t) => {
@@ -123,6 +145,7 @@ test('purgeExpiredAccountDeletions rời nhóm thường, bỏ qua DM, ghi tombs
   t.mock.method(PasskeyCredential, 'deleteMany', async () => {});
   t.mock.method(AiConversation, 'deleteMany', async () => {});
   t.mock.method(AiMessage, 'deleteMany', async () => {});
+  const aiPermissionSpy = t.mock.method(AiPermission, 'deleteMany', async () => {});
   t.mock.method(PushSubscription, 'deleteMany', async () => {});
   const cloudinarySpy = t.mock.method(cloudinary, 'deleteCloudinaryImage', () => {});
 
@@ -133,6 +156,7 @@ test('purgeExpiredAccountDeletions rời nhóm thường, bỏ qua DM, ghi tombs
   assert.equal(postPurge.mock.calls[0].arguments[0], 'u1');
   assert.equal(leaveRoomSpy.mock.calls[0].arguments[0], 'room1');
   assert.equal(cloudinarySpy.mock.calls.length, 2); // avatar + cover
+  assert.deepEqual(aiPermissionSpy.mock.calls[0].arguments[0], { user: 'u1' });
   assert.equal(user.nickname, 'Người dùng đã xóa');
   assert.equal(user.username, 'deleted-u1');
   assert.equal(user.isDeleted, true);

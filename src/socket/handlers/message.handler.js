@@ -26,6 +26,7 @@ const RECALL_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 // Rate limit: tối đa 8 tin nhắn/5s per userId, cộng dồn mọi socket/tab.
 const NS_MESSAGE_SEND = 'message-send';
+const NS_MESSAGE_REACT = 'message-react';
 const roomSendQueues = new Map();
 const dedupMemory = new Map();
 const DEDUP_SECONDS = 300;
@@ -103,7 +104,7 @@ module.exports = function registerMessageHandlers(io, socket) {
     let claim;
     let saved = false;
     try {
-      if (clientMsgId !== undefined && (typeof clientMsgId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientMsgId))) {
+      if (typeof clientMsgId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientMsgId)) {
         if (callback) callback({ success: false, code: 'INVALID_ID', message: 'ID tin nhắn không hợp lệ' });
         return;
       }
@@ -141,19 +142,17 @@ module.exports = function registerMessageHandlers(io, socket) {
           return socket.emit('error', { message: 'Không thể gửi tin nhắn trong đoạn chat này', code: 'DM_NOT_ALLOWED', clientMsgId });
         }
       }
-      if (clientMsgId) {
-        claim = await claimClientMessage(uIdStr, clientMsgId);
-        if (!claim.fresh) {
-          if (claim.value && claim.value !== 'processing') {
-            const previous = JSON.parse(claim.value);
-            socket.emit('message:new', previous);
-            if (callback) callback({ success: true, message: previous });
-          } else if (callback) callback({ success: false, code: 'IN_PROGRESS' });
-          return;
-        }
+      claim = await claimClientMessage(uIdStr, clientMsgId);
+      if (!claim.fresh) {
+        if (claim.value && claim.value !== 'processing') {
+          const previous = JSON.parse(claim.value);
+          socket.emit('message:new', previous);
+          if (callback) callback({ success: true, message: previous });
+        } else if (callback) callback({ success: false, code: 'IN_PROGRESS' });
+        return;
       }
       // Tin do trợ lý gửi: token phải ràng buộc đúng phòng và clientMsgId; dedup clientMsgId ở trên làm token dùng một lần.
-      if (aiActionToken !== undefined && !(clientMsgId && await verifyActionToken(aiActionToken, {
+      if (aiActionToken !== undefined && !(await verifyActionToken(aiActionToken, {
         userId, action: 'send_message', roomId: room._id, jti: clientMsgId,
       }))) {
         if (callback) callback({ success: false, code: 'AI_NOT_ALLOWED' });
@@ -167,8 +166,20 @@ module.exports = function registerMessageHandlers(io, socket) {
 
 
 
+      if (replyTo && (!mongoose.isObjectIdOrHexString(replyTo) || !await Message.exists({ _id: replyTo, room: room._id }))) {
+        if (callback) callback({ success: false, code: 'INVALID_REPLY' });
+        return socket.emit('error', { message: 'Tin nhắn được trả lời không thuộc phòng này', clientMsgId });
+      }
+      if (forwardedFrom && !mongoose.isObjectIdOrHexString(forwardedFrom)) {
+        if (callback) callback({ success: false, code: 'NO_PERMISSION' });
+        return socket.emit('error', { message: 'Tin nhắn chuyển tiếp không hợp lệ', clientMsgId });
+      }
       if (forwardedFrom) {
-        const originalMsg = await Message.findById(forwardedFrom).select('isDeleted').lean();
+        const originalMsg = await Message.findById(forwardedFrom).select('isDeleted room').lean();
+        if (originalMsg && !await Room.exists({ _id: originalMsg.room, members: userId })) {
+          if (callback) callback({ success: false, code: 'NO_PERMISSION' });
+          return socket.emit('error', { message: 'Không có quyền chuyển tiếp tin nhắn này', clientMsgId });
+        }
         if (!originalMsg) {
           const isValidId = mongoose.Types.ObjectId.isValid(forwardedFrom);
           const createdAt = isValidId ? new mongoose.Types.ObjectId(forwardedFrom).getTimestamp() : null;
@@ -208,6 +219,7 @@ module.exports = function registerMessageHandlers(io, socket) {
           epoch,
           sender: userId,
           room: roomId,
+          clientMsgId,
           type: type || 'text',
           attachment: attachment?._id || null,
           replyTo: replyTo || null,
@@ -218,42 +230,35 @@ module.exports = function registerMessageHandlers(io, socket) {
         });
         saved = true;
         const clientMsg = msg.toObject({ flattenMaps: true });
-        if (clientMsgId) {
-          clientMsg.clientMsgId = clientMsgId;
-          // Persist dedup immediately after MongoDB commits. Populate and Room updates may fail,
-          // but a retry must still resolve to this message instead of creating another one.
-          clientMsg.sender = {
-            _id: userId,
-            username: socket.user.username,
-            nickname: socket.user.nickname,
-            avatar: socket.user.avatar,
-          };
-          await completeClientMessage(claim.key, clientMsg);
-        }
+        // Persist dedup immediately after MongoDB commits. Populate and Room updates may fail,
+        // but a retry must still resolve to this message instead of creating another one.
+        clientMsg.sender = {
+          _id: userId,
+          username: socket.user.username,
+          nickname: socket.user.nickname,
+          avatar: socket.user.avatar,
+        };
+        await completeClientMessage(claim.key, clientMsg);
 
         await msg.populate('sender', userFields.BASIC);
         if (replyTo) {
           await msg.populate({
             path: 'replyTo',
-            select: 'sender content type fileName isDeleted iv tag encryptedKeys',
+            select: 'sender content type fileName isDeleted isEdited clientMsgId iv tag encryptedKeys scheme senderDeviceId epoch',
             populate: { path: 'sender', select: userFields.BASIC }
           });
         }
         if (forwardedFrom) {
           await msg.populate({
             path: 'forwardedFrom',
-            select: 'sender content iv tag encryptedKeys',
+            select: 'sender content isEdited clientMsgId iv tag encryptedKeys scheme senderDeviceId epoch',
             populate: { path: 'sender', select: userFields.MINIMAL }
           });
         }
         await Room.findByIdAndUpdate(roomId, { lastMessage: msg._id });
 
-        if (clientMsgId) {
-          Object.assign(clientMsg, msg.toObject({ flattenMaps: true }), { clientMsgId });
-        }
-        const mailboxMsg = { ...clientMsg };
-        delete mailboxMsg.clientMsgId; // Mailbox nằm trong MongoDB; clientMsgId chỉ dùng cho ACK/broadcast trực tiếp.
-        await queueRoomEvent(io, room.members, socket.data.deviceId, 'message:new', mailboxMsg);
+        Object.assign(clientMsg, msg.toObject({ flattenMaps: true }));
+        await queueRoomEvent(io, room.members, socket.data.deviceId, 'message:new', clientMsg);
         io.to(roomId).emit('message:new', clientMsg);
         if (callback) callback({ success: true, message: clientMsg });
         // Push chỉ là tín hiệu chung để mở phòng; không được trì hoãn ACK hay chứa dữ liệu E2EE.
@@ -322,36 +327,36 @@ module.exports = function registerMessageHandlers(io, socket) {
     }
   });
 
-  socket.on('message:react', async ({ messageId, emoji }) => {
+  socket.on('message:react', async ({ messageId, emoji } = {}) => {
     try {
-      const msg = await Message.findById(messageId);
+      if (!mongoose.isObjectIdOrHexString(messageId) || typeof emoji !== 'string' || !emoji || emoji.length > 32 || /\s/.test(emoji)) return;
+      const limit = await checkRateWindow(NS_MESSAGE_REACT, userId.toString(), { maxCount: 30, windowMs: 10000 });
+      if (limit.limited) return;
+      const msg = await Message.findById(messageId).select('room reactions');
       if (!msg) return;
       const room = await Room.findOne({ _id: msg.room, members: userId }).select('_id members');
       if (!room) return socket.emit('error', { message: 'Không có quyền' });
 
-      // Mỗi người chỉ giữ tối đa 1 emoji/tin nhắn — gỡ khỏi nhóm emoji cũ (nếu có) trước khi
-      // xử lý. Bấm lại đúng emoji đang giữ = bỏ react; bấm emoji khác = chuyển sang emoji đó.
-      const prevIdx = msg.reactions.findIndex(r => r.users.some(u => u.toString() === userId.toString()));
-      const hadSameEmoji = prevIdx > -1 && msg.reactions[prevIdx].emoji === emoji;
-      if (prevIdx > -1) {
-        msg.reactions[prevIdx].users = msg.reactions[prevIdx].users.filter(u => u.toString() !== userId.toString());
-        if (msg.reactions[prevIdx].users.length === 0) msg.reactions.splice(prevIdx, 1);
-      }
-
+      // Mỗi người giữ tối đa 1 emoji/tin nhắn: bấm lại đúng emoji đang giữ = bỏ react, emoji khác = chuyển.
+      // Các bước đều là update atomic nên reaction đồng thời của người khác không bị ghi đè.
+      const hadSameEmoji = msg.reactions.some(r => r.emoji === emoji && r.users.some(u => u.equals(userId)));
+      await Message.updateOne({ _id: msg._id }, { $pull: { 'reactions.$[].users': userId } });
       if (!hadSameEmoji) {
-        const idx = msg.reactions.findIndex(r => r.emoji === emoji);
-        if (idx > -1) msg.reactions[idx].users.push(userId);
-        else msg.reactions.push({ emoji, users: [userId] });
+        const added = await Message.updateOne({ _id: msg._id, 'reactions.emoji': emoji }, { $addToSet: { 'reactions.$.users': userId } });
+        if (!added.matchedCount) {
+          const pushed = await Message.updateOne({ _id: msg._id, 'reactions.emoji': { $ne: emoji } }, { $push: { reactions: { emoji, users: [userId] } } });
+          if (!pushed.matchedCount) await Message.updateOne({ _id: msg._id, 'reactions.emoji': emoji }, { $addToSet: { 'reactions.$.users': userId } });
+        }
       }
+      await Message.updateOne({ _id: msg._id }, { $pull: { reactions: { users: { $size: 0 } } } });
 
-      await msg.save();
-      await msg.populate('reactions.users', userFields.MINIMAL);
+      const updated = await Message.findById(msg._id).select('room reactions').populate('reactions.users', userFields.MINIMAL);
       const payload = {
-        messageId, reactions: msg.reactions,
-        roomId: msg.room.toString(),
+        messageId, reactions: updated.reactions,
+        roomId: updated.room.toString(),
       };
       await queueRoomEvent(io, room.members, socket.data.deviceId, 'message:reacted', payload);
-      io.to(msg.room.toString()).emit('message:reacted', payload);
+      io.to(updated.room.toString()).emit('message:reacted', payload);
     } catch (err) {
       sendSocketError(socket, err);
     }

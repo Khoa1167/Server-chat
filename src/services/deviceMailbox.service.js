@@ -1,23 +1,24 @@
 const DeviceMailbox = require('../models/DeviceMailbox');
 const User = require('../models/User');
 
-async function recipientDeviceIds(memberIds, excludedDeviceId) {
+async function recipientDevices(memberIds, excludedDeviceId) {
   const users = await User.find({ _id: { $in: memberIds } }).select('devices');
-  return users.flatMap(user => user.devices)
+  return users.flatMap(user => user.devices
     .filter(device => !device.isRevoked && device.tokenHash && device.deviceId !== excludedDeviceId)
-    .map(device => device.deviceId);
+    .map(device => ({ recipientUser: user._id, recipientDeviceId: device.deviceId })));
 }
 
 async function queueRoomEvent(io, memberIds, excludedDeviceId, event, payload) {
-  const deviceIds = await recipientDeviceIds(memberIds, excludedDeviceId);
-  if (!deviceIds.length) return;
-  const entries = await DeviceMailbox.insertMany(deviceIds.map(recipientDeviceId => ({ recipientDeviceId, event, payload })));
-  const entryByDevice = new Map(entries.map(entry => [entry.recipientDeviceId, entry._id.toString()]));
-  const sockets = await io.fetchSockets();
-  sockets.filter(socket => deviceIds.includes(socket.data.deviceId)).forEach(socket => {
-    socket.emit('mailbox:event', { id: entryByDevice.get(socket.data.deviceId), event, payload });
+  const recipients = await recipientDevices(memberIds, excludedDeviceId);
+  if (!recipients.length) return;
+  const entries = await DeviceMailbox.insertMany(recipients.map(recipient => ({ ...recipient, event, payload })));
+  entries.forEach(entry => {
+    io.to(`device:${entry.recipientUser}:${entry.recipientDeviceId}`)
+      .emit('mailbox:event', { id: entry._id.toString(), event, payload });
   });
 }
+
+const ownerFilter = socket => ({ recipientUser: socket.data.user._id, recipientDeviceId: socket.data.deviceId });
 
 function mailboxPageLimit(limit) {
   const value = Number(limit);
@@ -25,7 +26,7 @@ function mailboxPageLimit(limit) {
 }
 
 async function pullMailbox(socket, { cursor, limit } = {}) {
-  const query = { recipientDeviceId: socket.data.deviceId, expiresAt: { $gt: new Date() } };
+  const query = { ...ownerFilter(socket), expiresAt: { $gt: new Date() } };
   if (cursor) {
     if (typeof cursor !== 'object' || typeof cursor.id !== 'string' || !/^[a-f\d]{24}$/i.test(cursor.id)) {
       throw new Error('Mailbox cursor không hợp lệ');
@@ -49,8 +50,8 @@ async function pullMailbox(socket, { cursor, limit } = {}) {
 }
 
 async function acknowledgeMailbox(socket, id) {
-  if (typeof id !== 'string' || !id) return;
-  await DeviceMailbox.deleteOne({ _id: id, recipientDeviceId: socket.data.deviceId });
+  if (typeof id !== 'string' || !/^[a-f\d]{24}$/i.test(id)) return;
+  await DeviceMailbox.deleteOne({ _id: id, ...ownerFilter(socket) });
 }
 
 module.exports = { queueRoomEvent, pullMailbox, acknowledgeMailbox };

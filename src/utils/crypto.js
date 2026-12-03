@@ -56,19 +56,13 @@ const encryptWith = (purpose, text) => {
   if (!text) return '';
   const strVal = String(text).trim();
   if (!strVal) return '';
-  // Idempotent: không mã hóa lại giá trị đã mã hóa (nhận diện cả định dạng mới có kid lẫn cũ).
-  if (isEncrypted(strVal)) return strVal;
-  try {
-    const iv = crypto.randomBytes(IV_LENGTH);
-    const cipher = crypto.createCipheriv(ALGORITHM, CURRENT[purpose], iv);
-    let encrypted = cipher.update(strVal, 'utf8', 'hex');
-    encrypted += cipher.final('hex');
-    const tag = cipher.getAuthTag().toString('hex');
-    return `${CURRENT_KID}:${iv.toString('hex')}:${tag}:${encrypted}`;
-  } catch (err) {
-    logger.error({ err }, `[Crypto] Encrypt ${purpose} error`);
-    return strVal;
-  }
+  // Lỗi mã hóa phải ném ra để không bao giờ lưu plaintext; caller luôn giải mã trước khi gọi.
+  const iv = crypto.randomBytes(IV_LENGTH);
+  const cipher = crypto.createCipheriv(ALGORITHM, CURRENT[purpose], iv);
+  let encrypted = cipher.update(strVal, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  const tag = cipher.getAuthTag().toString('hex');
+  return `${CURRENT_KID}:${iv.toString('hex')}:${tag}:${encrypted}`;
 };
 
 const decryptOnce = (purpose, subKeys, ivHex, tagHex, ciphertextHex) => {
@@ -116,14 +110,6 @@ const decryptWith = (purpose, encryptedText) => {
   return encryptedText;
 };
 
-const isEncrypted = (strVal) => {
-  if (!strVal.includes(':')) return false;
-  const parts = strVal.split(':');
-  if (parts.length === 4 && parts[1].length === IV_LENGTH * 2 && parts[2].length === 32) return true;
-  if (parts.length === 3 && parts[0].length === IV_LENGTH * 2 && parts[1].length === 32) return true;
-  return false;
-};
-
 /** Mã hóa dữ liệu PII (Số điện thoại, Ngày sinh...) */
 const encryptPII = (text) => encryptWith('pii', text);
 /** Giải mã dữ liệu PII */
@@ -136,7 +122,7 @@ const decryptReportContent = (encryptedText) => decryptWith('report', encryptedT
 
 const encryptMfaSecret = (text) => {
   const encrypted = encryptWith('mfa', text);
-  if (!isEncrypted(encrypted)) throw new Error('Không thể mã hóa TOTP secret');
+  if (!encrypted) throw new Error('Không thể mã hóa TOTP secret');
   return encrypted;
 };
 const decryptMfaSecret = (encryptedText) => decryptWith('mfa', encryptedText);

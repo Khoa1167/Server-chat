@@ -41,7 +41,7 @@ async function callProvider(endpoint, payload) {
 
 async function checkLinkSafety(value, log) {
   let url;
-  try { url = normalizeUrl(value); } catch { return { safe: true, unknown: true, message: 'URL không hợp lệ' }; }
+  try { url = normalizeUrl(value); } catch { return { safe: null, unknown: true, message: 'URL không hợp lệ' }; }
   const key = cacheKey(url);
   const cached = await getCached(key);
   if (cached) {
@@ -50,7 +50,7 @@ async function checkLinkSafety(value, log) {
   }
 
   const apiKey = process.env.SAFE_BROWSING_API_KEY;
-  if (!apiKey) return { safe: true, unknown: true, source: 'disabled' };
+  if (!apiKey) return { safe: null, unknown: true, source: 'disabled' };
   const endpoint = `https://safebrowsing.googleapis.com/v4/threatMatches:find?key=${apiKey}`;
   const payload = {
     client: { clientId: 'chat-app-security', clientVersion: '1.0.0' },
@@ -76,7 +76,7 @@ async function checkLinkSafety(value, log) {
       await delay((attempt + 1) * 250 + Math.floor(Math.random() * 100));
     }
   }
-  return { safe: true, unknown: true, source: 'unavailable' };
+  return { safe: null, unknown: true, source: 'unavailable' };
 }
 
 module.exports = { checkLinkSafety };

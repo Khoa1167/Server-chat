@@ -91,10 +91,10 @@ test('blocked or unfriended users cannot relay a message through an existing DM 
     emit(event, payload) { emitted.push({ event, payload }); },
   };
   registerMessageHandlers({}, socket);
-  await handlers.get('message:send')({ roomId: 'room', type: 'text' });
+  await handlers.get('message:send')({ roomId: 'room', type: 'text', clientMsgId: 'd0803e35-6b97-47e5-a8d3-b14974e59a01' });
   assert.equal(emitted[0].payload.code, 'DM_NOT_ALLOWED');
   blocked = false;
-  await handlers.get('message:send')({ roomId: 'room', type: 'text' });
+  await handlers.get('message:send')({ roomId: 'room', type: 'text', clientMsgId: 'd0803e35-6b97-47e5-a8d3-b14974e59a01' });
   assert.equal(emitted[1].payload.code, 'DM_NOT_ALLOWED');
 });
 

@@ -1,7 +1,14 @@
 const router = require('express').Router();
 const { protect } = require('../middleware/auth');
-const { uploadRoomAvatar, uploadChatBackground } = require('../config/cloudinary');
+const { uploadRoomAvatar, uploadChatBackground, cleanupUploadOnError } = require('../config/cloudinary');
 const roomsController = require('../controllers/rooms.controller');
+const { assertRoomImageUploadAllowed } = require('../services/rooms.service');
+
+// Chặn trước khi multer tải ảnh lên Cloudinary (lỗi được global error handler trả về).
+const guardRoomImage = (ownerOnly) => async (req, res, next) => {
+  await assertRoomImageUploadAllowed(req.params.id, req.user._id, ownerOnly);
+  next();
+};
 
 // GET /api/rooms — lấy danh sách phòng của user
 router.get('/', protect, roomsController.listMyRooms);
@@ -38,13 +45,13 @@ router.put('/:id/settings', protect, roomsController.updateRoomSettings);
 
 // POST /api/rooms/:id/avatar — đổi avatar phòng nhóm (chỉ chủ phòng) — ảnh thường qua Cloudinary,
 // không phải nội dung tin nhắn nên không nằm trong vùng E2EE (giống avatar/cover cá nhân)
-router.post('/:id/avatar', protect, uploadRoomAvatar.single('avatar'), roomsController.updateRoomAvatar);
+router.post('/:id/avatar', protect, guardRoomImage(true), cleanupUploadOnError, uploadRoomAvatar.single('avatar'), roomsController.updateRoomAvatar);
 
 // PUT /api/rooms/:id/chat-background — đổi nền khung chat (DM lẫn nhóm, bất kỳ thành viên nào)
 router.put('/:id/chat-background', protect, roomsController.updateChatBackground);
 
 // POST /api/rooms/:id/chat-background/image — ảnh nền dùng chung cho toàn phòng.
-router.post('/:id/chat-background/image', protect, uploadChatBackground.single('image'), roomsController.updateChatBackgroundImage);
+router.post('/:id/chat-background/image', protect, guardRoomImage(false), cleanupUploadOnError, uploadChatBackground.single('image'), roomsController.updateChatBackgroundImage);
 
 // Attachment E2EE: server chỉ cấp URL R2 tạm thời sau khi kiểm tra thành viên phòng.
 router.post('/:id/attachments', protect, roomsController.createAttachmentUpload);

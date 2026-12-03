@@ -76,6 +76,8 @@ const userSchema = new mongoose.Schema({
     // Key identity dùng trong encrypted envelope. Device cũ tự tương thích vì service đặt bằng deviceId.
     e2eeKeyId:    { type: String, required: true },
     publicKey:    { type: String, required: true },
+    // Khóa ECDSA P-256 (JWK) để ký bản phân phối Sender Key của thiết bị này.
+    signingPublicKey: { type: String, required: true },
     deviceName:   { type: String, default: 'Unknown Device' },
     // Hash (SHA-256) của token thiết bị opaque hiện hành — null nghĩa là chưa có/đã bị thu hồi
     // (logout/revoke/đổi mật khẩu). Không lưu token thô. Xem server/src/utils/auth/deviceToken.js.
@@ -86,6 +88,8 @@ const userSchema = new mongoose.Schema({
     lastActiveAt: { type: Date, default: Date.now },
   }],
 }, { timestamps: true });
+
+userSchema.index({ 'devices.deviceId': 1 }, { unique: true, partialFilterExpression: { 'devices.deviceId': { $exists: true } } });
 
 userSchema.pre('save', async function() {
   // Migration lazy cho device tạo trước e2eeKeyId; envelope lịch sử vốn đã dùng deviceId.

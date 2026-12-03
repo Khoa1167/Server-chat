@@ -10,11 +10,14 @@ const LoginHistory = require('../models/LoginHistory');
 const PasskeyCredential = require('../models/PasskeyCredential');
 const AiConversation = require('../models/AiConversation');
 const AiMessage = require('../models/AiMessage');
+const AiPermission = require('../models/AiPermission');
 const AppError = require('../utils/AppError');
 const { decryptPII, hashBlindIndexAllKeys } = require('../utils/crypto');
 // require nguyên module (không destructure) — cùng lý do với roomsService ở dưới, giữ mock được trong test.
 const cloudinary = require('../config/cloudinary');
-const { generateOTP, hashOTP } = require('./auth.service');
+const { generateOTP, hashOTP, assertCurrentPassword } = require('./auth.service');
+const { checkLock, recordFailure, checkRateWindow } = require('../utils/rateLimiter');
+const { normalizeEmail, isValidEmail } = require('../validators/auth.validator');
 // require nguyên module (không destructure) để test mock được roomsService.leaveRoom — destructure
 // sẽ chụp cứng reference gốc lúc require, mock sau đó trên module.exports không có tác dụng.
 const roomsService = require('./rooms.service');
@@ -24,21 +27,34 @@ const { removeUserPushSubscriptions } = require('./pushSubscriptions.service');
 const GRACE_PERIOD_MS = 14 * 24 * 60 * 60 * 1000;
 const RECOVERY_OTP_TTL_MS = 10 * 60 * 1000;
 const MAX_RECOVERY_ATTEMPTS = 5;
+const NS_RECOVERY_IP = 'account-recovery-ip';
+const NS_RECOVERY_EMAIL = 'account-recovery-email';
+const NS_RECOVERY_VERIFY_IP = 'account-recovery-verify-ip';
+const NS_DAILY_OTP_BUDGET = 'daily-otp-budget';
+const DAILY_OTP_BUDGET_MAX = 200;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-async function requestAccountDeletion(currentUser, { currentPassword }) {
+// Chuẩn hóa email đầu vào; trả null nếu không phải email hợp lệ.
+function parseEmail(email) {
+  if (typeof email !== 'string') return null;
+  const lower = normalizeEmail(email);
+  return isValidEmail(lower) ? lower : null;
+}
+
+async function requestAccountDeletion(currentUser, { currentPassword } = {}, io = null) {
   if (typeof currentPassword !== 'string') {
     throw new AppError('Thiếu mật khẩu xác nhận', 400);
   }
   const user = await User.findById(currentUser._id);
-  if (!user || !await user.comparePassword(currentPassword)) {
-    throw new AppError('Mật khẩu không đúng', 401);
-  }
+  if (!user) throw new AppError('Mật khẩu không đúng', 401);
+  await assertCurrentPassword(user, currentPassword);
 
   user.pendingDeletionAt = new Date(Date.now() + GRACE_PERIOD_MS);
   // Thu hồi toàn bộ device token — đăng xuất khắp nơi ngay, giống hành vi đổi mật khẩu.
   user.devices = [];
   await user.save();
   await removeUserPushSubscriptions(user._id);
+  io?.in(`user:${user._id}`).disconnectSockets(true);
 
   const email = decryptPII(user.email);
   if (email) {
@@ -48,8 +64,17 @@ async function requestAccountDeletion(currentUser, { currentPassword }) {
   return { pendingDeletionAt: user.pendingDeletionAt };
 }
 
-async function requestAccountRecovery(email) {
-  const lowerEmail = (email || '').trim().toLowerCase();
+async function requestAccountRecovery(email, ip = 'unknown') {
+  const lowerEmail = parseEmail(email);
+  if (!lowerEmail) throw new AppError('Email không hợp lệ', 400);
+
+  const ipLock = await checkLock(NS_RECOVERY_IP, ip);
+  if (ipLock.locked) throw new AppError(`Bạn đã yêu cầu quá nhiều lần. Thử lại sau ${ipLock.waitMinutes} phút.`, 429);
+  await recordFailure(NS_RECOVERY_IP, ip);
+  const emailLock = await checkLock(NS_RECOVERY_EMAIL, lowerEmail);
+  if (emailLock.locked) throw new AppError(`Email này đã yêu cầu quá nhiều lần. Thử lại sau ${emailLock.waitMinutes} phút.`, 429);
+  await recordFailure(NS_RECOVERY_EMAIL, lowerEmail, { maxAttempts: 3 });
+
   const user = await User.findOne({ emailHash: { $in: hashBlindIndexAllKeys(lowerEmail) } });
   const genericResponse = { message: 'Nếu email này có tài khoản đang chờ xóa, mã khôi phục đã được gửi.' };
   // Không lộ email nào tồn tại/đang chờ xóa — luôn trả cùng message, giống tinh thần chống dò
@@ -58,10 +83,14 @@ async function requestAccountRecovery(email) {
     return genericResponse;
   }
 
+  const budget = await checkRateWindow(NS_DAILY_OTP_BUDGET, 'global', { maxCount: DAILY_OTP_BUDGET_MAX, windowMs: DAY_MS });
+  if (budget.limited) throw new AppError('Hệ thống tạm ngừng gửi email OTP hôm nay, vui lòng thử lại vào ngày mai.', 503);
+
   const otp = generateOTP();
+  // Không reset attempts khi xin mã mới, tránh vòng "xin mã → đoán 5 lần" vô hạn.
   await AccountRecovery.findOneAndUpdate(
     { userId: user._id },
-    { otp: hashOTP(otp), attempts: 0, expiresAt: new Date(Date.now() + RECOVERY_OTP_TTL_MS) },
+    { $set: { otp: hashOTP(otp), expiresAt: new Date(Date.now() + RECOVERY_OTP_TTL_MS) }, $setOnInsert: { attempts: 0 } },
     { upsert: true }
   );
   const realEmail = decryptPII(user.email);
@@ -70,30 +99,29 @@ async function requestAccountRecovery(email) {
   return genericResponse;
 }
 
-async function verifyAccountRecovery(email, otp) {
-  if (!email || !otp) throw new AppError('Thiếu email hoặc mã OTP', 400);
-  const lowerEmail = email.trim().toLowerCase();
+async function verifyAccountRecovery(email, otp, ip = 'unknown') {
+  const lowerEmail = parseEmail(email);
+  if (!lowerEmail || typeof otp !== 'string' || !/^\d{6}$/.test(otp.trim())) {
+    throw new AppError('Thiếu email hoặc mã OTP', 400);
+  }
+  const ipLimit = await checkRateWindow(NS_RECOVERY_VERIFY_IP, ip, { maxCount: 20, windowMs: 15 * 60 * 1000 });
+  if (ipLimit.limited) throw new AppError('Bạn đã thử quá nhiều lần, vui lòng thử lại sau.', 429);
   const user = await User.findOne({ emailHash: { $in: hashBlindIndexAllKeys(lowerEmail) } });
   if (!user || !user.pendingDeletionAt) {
     throw new AppError('Không tìm thấy yêu cầu khôi phục', 400);
   }
 
-  const record = await AccountRecovery.findOne({ userId: user._id });
-  if (!record) throw new AppError('Không tìm thấy yêu cầu khôi phục', 400);
-
-  if (new Date() > record.expiresAt) {
-    await AccountRecovery.deleteOne({ _id: record._id });
-    throw new AppError('Mã OTP đã hết hạn, vui lòng yêu cầu lại', 400);
-  }
-  if (record.attempts >= MAX_RECOVERY_ATTEMPTS) {
-    await AccountRecovery.deleteOne({ _id: record._id });
-    throw new AppError('Quá nhiều lần nhập sai mã OTP, vui lòng yêu cầu lại', 400);
+  // Giữ chỗ 1 lượt thử bằng $inc atomic trước khi so khớp, request song song không vượt được giới hạn.
+  const record = await AccountRecovery.findOneAndUpdate(
+    { userId: user._id, attempts: { $lt: MAX_RECOVERY_ATTEMPTS }, expiresAt: { $gt: new Date() } },
+    { $inc: { attempts: 1 } },
+    { new: true }
+  );
+  if (!record) {
+    throw new AppError('Mã OTP đã hết hạn hoặc đã nhập sai quá nhiều lần, vui lòng yêu cầu lại', 400);
   }
 
-  const hashedInputOtp = hashOTP(otp.trim());
-  if (record.otp !== hashedInputOtp) {
-    record.attempts += 1;
-    await record.save();
+  if (record.otp !== hashOTP(otp.trim())) {
     throw new AppError(`Mã OTP không chính xác, còn ${MAX_RECOVERY_ATTEMPTS - record.attempts} lần thử`, 400);
   }
 
@@ -123,6 +151,7 @@ async function purgeOneAccount(user, io) {
     PasskeyCredential.deleteMany({ user: user._id }),
     AiConversation.deleteMany({ owner: user._id }),
     AiMessage.deleteMany({ owner: user._id }),
+    AiPermission.deleteMany({ user: user._id }),
     removeUserPushSubscriptions(user._id),
   ]);
 

@@ -13,6 +13,7 @@ const Friendship = require('../src/models/Friendship');
 const SenderKeyDistribution = require('../src/models/SenderKeyDistribution');
 const registerMessageHandlers = require('../src/socket/handlers/message.handler');
 const registerCallHandlers = require('../src/socket/handlers/call.handler');
+const fakeIo = require('./helpers/fakeIo');
 const { signJwt, verifyJwt } = require('../src/utils/auth/jwtKeys');
 const {
   CAPABILITY_CATALOG, PERMISSION_FIELDS, authorizeAction, verifyActionToken, updatePermissions,
@@ -158,7 +159,7 @@ test('call:request dùng lại token trợ lý thì bị từ chối', async (t)
     emit(event, payload) { emitted.push({ event, payload }); },
   };
   const receiver = { id: 'receiver-tab', data: { user: { _id: RECEIVER_ID } }, emit(event) { emitted.push({ event: `receiver:${event}` }); } };
-  registerCallHandlers({ fetchSockets: async () => [caller, receiver] }, caller);
+  registerCallHandlers(fakeIo([caller, receiver]), caller);
   const { token } = await authorizeAction({ _id: 'call-user' }, { action: 'start_audio_call', actionId: actionId(9), receiverId: RECEIVER_ID });
   const request = { receiverId: RECEIVER_ID, signalData: {}, type: 'audio', aiActionToken: token };
   await handlers.get('call:request')(request);
@@ -178,7 +179,7 @@ test('call:request với token cuộc gọi video dùng cho cuộc gọi thoại
     on(event, handler) { handlers.set(event, handler); },
     emit(event, payload) { emitted.push({ event, payload }); },
   };
-  registerCallHandlers({ fetchSockets: async () => [caller] }, caller);
+  registerCallHandlers(fakeIo([caller]), caller);
   const { token } = await authorizeAction({ _id: 'call-user-2' }, { action: 'start_video_call', actionId: actionId(10), receiverId: RECEIVER_ID });
   await handlers.get('call:request')({ receiverId: RECEIVER_ID, signalData: {}, type: 'audio', aiActionToken: token });
   assert.equal(emitted[0]?.payload?.reason, 'ai_not_allowed');

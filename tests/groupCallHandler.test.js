@@ -47,7 +47,7 @@ test('call:group-join từ chối roomId không hợp lệ mà không đụng DB
   const acks = [];
   await socket.trigger('call:group-join', { roomId: 'not-an-object-id' }, (res) => acks.push(res));
 
-  assert.deepEqual(acks, []);
+  assert.deepEqual(acks, [{ error: 'invalid' }]);
   assert.equal(findOneSpy.mock.calls.length, 0);
 });
 

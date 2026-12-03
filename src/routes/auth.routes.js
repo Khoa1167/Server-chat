@@ -1,7 +1,14 @@
 const router = require('express').Router();
 const { protect, requireDeviceSession } = require('../middleware/auth');
-const { uploadAvatar, uploadCover } = require('../config/cloudinary');
+const { uploadAvatar, uploadCover, cleanupUploadOnError } = require('../config/cloudinary');
 const authController = require('../controllers/auth.controller');
+const { assertProfileImageUploadAllowed } = require('../services/auth.service');
+
+// Chặn trước khi multer tải ảnh lên Cloudinary (lỗi được global error handler trả về).
+const guardProfileImage = (kind) => async (req, res, next) => {
+  await assertProfileImageUploadAllowed(req.user, kind);
+  next();
+};
 
 // ─── Đăng ký (OTP) ───────────────────────────────────────────────────────────
 router.post('/send-otp', authController.sendRegisterOtp);
@@ -45,9 +52,9 @@ router.put('/profile', protect, authController.updateProfile);
 router.post('/request-email-change', protect, authController.requestEmailChange);
 router.post('/verify-email-change', protect, authController.verifyEmailChange);
 router.put('/change-password', protect, authController.changePassword);
-router.post('/avatar', protect, uploadAvatar.single('avatar'), authController.updateAvatar);
+router.post('/avatar', protect, guardProfileImage('avatar'), cleanupUploadOnError, uploadAvatar.single('avatar'), authController.updateAvatar);
 router.delete('/avatar', protect, authController.removeAvatar);
-router.post('/cover', protect, uploadCover.single('cover'), authController.updateCover);
+router.post('/cover', protect, guardProfileImage('cover'), cleanupUploadOnError, uploadCover.single('cover'), authController.updateCover);
 router.delete('/cover', protect, authController.removeCover);
 
 // ─── Quên mật khẩu / đặt lại mật khẩu ───────────────────────────────────────

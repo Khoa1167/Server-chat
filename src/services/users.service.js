@@ -7,7 +7,10 @@ const deviceKeysCache = require('../utils/deviceKeysCache');
 function formatAndCache(userDoc) {
   const devices = userDoc.devices
     .filter(d => !d.isRevoked)
-  .map(d => ({ deviceId: d.deviceId, e2eeKeyId: d.e2eeKeyId || d.deviceId, publicKey: d.publicKey, registeredAt: d.registeredAt }));
+    .map(d => ({
+      userId: userDoc._id.toString(), deviceId: d.deviceId, e2eeKeyId: d.e2eeKeyId || d.deviceId,
+      publicKey: d.publicKey, signingPublicKey: d.signingPublicKey, registeredAt: d.registeredAt,
+    }));
   return deviceKeysCache.set(userDoc._id, devices);
 }
 
