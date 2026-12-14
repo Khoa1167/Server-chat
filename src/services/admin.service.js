@@ -1,25 +1,26 @@
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const AppError = require('../utils/AppError');
+const { hashBlindIndexAllKeys } = require('../utils/crypto');
+const { isValidEmail, normalizeEmail } = require('../validators/auth.validator');
 
 const PAGE_SIZE = 20;
 
+// Bộ lọc tìm người dùng: userId (kể cả dán link hồ sơ), email đầy đủ (qua blind index vì email đã mã hóa),
+// còn lại khớp một phần nickname hoặc username.
+function buildUserSearchFilter(q) {
+  const trimmed = typeof q === 'string' ? q.trim() : '';
+  if (!trimmed) return {};
+  const idMatch = trimmed.match(/[0-9a-fA-F]{24}/);
+  if (idMatch && mongoose.Types.ObjectId.isValid(idMatch[0])) return { _id: idMatch[0] };
+  const email = normalizeEmail(trimmed);
+  if (isValidEmail(email)) return { emailHash: { $in: hashBlindIndexAllKeys(email) } };
+  const pattern = { $regex: trimmed.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&'), $options: 'i' };
+  return { $or: [{ nickname: pattern }, { username: pattern }] };
+}
+
 async function listUsers({ q, page }) {
-  const filter = {};
-  if (q && q.trim()) {
-    const trimmed = q.trim();
-    // Dán nguyên link chia sẻ trang cá nhân (?add-friend=<userId>, xem ShareProfileModal.jsx) hoặc
-    // userId trần đều tìm được — trích đúng 24 ký tự hex ObjectId để khớp chính xác 1 user.
-    const idMatch = trimmed.match(/[0-9a-fA-F]{24}/);
-    if (idMatch && mongoose.Types.ObjectId.isValid(idMatch[0])) {
-      filter._id = idMatch[0];
-    } else {
-      // Không tìm theo username/email — cả 2 không phải thứ admin cần tra (username không đổi
-      // được, email giờ mã hóa AES-GCM ở DB nên ciphertext cũng không regex được nữa).
-      const escapedQuery = trimmed.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
-      filter.nickname = { $regex: escapedQuery, $options: 'i' };
-    }
-  }
+  const filter = buildUserSearchFilter(q);
 
   const [users, total] = await Promise.all([
     User.find(filter)
@@ -189,4 +190,4 @@ async function listPublicRooms({ q, page }) {
   return { rooms, total, page, pageSize: PAGE_SIZE };
 }
 
-module.exports = { listUsers, banUser, unbanUser, getStats, listPublicRooms, chuanSoNgay, cacNgay, dayDu };
+module.exports = { listUsers, buildUserSearchFilter, banUser, unbanUser, getStats, listPublicRooms, chuanSoNgay, cacNgay, dayDu };
