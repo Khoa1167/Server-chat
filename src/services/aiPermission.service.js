@@ -18,7 +18,7 @@ const NS_AI_SEND = 'ai-send-message';
 // Không bao giờ thêm quyền đổi cài đặt, đổi quyền, xuất khóa, xóa dữ liệu, quản lý thiết bị hay đổi mật khẩu.
 const CAPABILITY_CATALOG = [
   { key: 'contacts.read', field: 'contactsRead', tier: 1, actions: ['open_friends', 'open_chat', 'find_contact'], label: 'Xem danh bạ', description: 'Cho phép trợ lý tìm người trong danh sách bạn bè và mở cuộc trò chuyện.' },
-  { key: 'messages.read', field: 'messagesRead', tier: 1, actions: [], label: 'Đọc tin nhắn', description: 'Cho phép trợ lý đọc to hoặc tóm tắt tin nhắn trên máy bạn.' },
+  { key: 'messages.read', field: 'messagesRead', tier: 1, actions: ['find_room', 'read_recent_messages', 'search_messages'], label: 'Đọc tin nhắn', description: 'Cho phép trợ lý mở nhóm, đọc và tìm tin nhắn đã lưu trên máy bạn. Nội dung đọc được không gửi lên Gemini.' },
   { key: 'messages.draft', field: 'messagesDraft', tier: 1, actions: ['draft_message'], label: 'Soạn tin nhắn', description: 'Cho phép trợ lý soạn sẵn nội dung vào ô chat, không tự gửi đi.' },
   { key: 'messages.send', field: 'messagesSend', tier: 2, actions: ['send_message'], label: 'Gửi tin nhắn', description: 'Cho phép trợ lý gửi tin nhắn thay bạn sau 3 giây chờ hủy.' },
   { key: 'calls.start', field: 'callsStart', tier: 2, actions: ['start_audio_call', 'start_video_call'], label: 'Bắt đầu cuộc gọi', description: 'Cho phép trợ lý gọi điện thay bạn sau 3 giây chờ hủy.' },

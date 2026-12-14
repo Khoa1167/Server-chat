@@ -33,6 +33,17 @@ test('chỉ dẫn hệ thống xưng đúng tên trợ lý và không tự nhậ
   assert.match(instruction, /không nhắc tên mô hình/);
 });
 
+test('chỉ dẫn có ngày giờ Việt Nam hiện tại và khả năng thật của trợ lý', async (t) => {
+  const bodies = mockGemini(t);
+  await aiService.getReply([{ role: 'user', content: 'hôm nay thứ mấy?' }], []);
+  const instruction = bodies[0].systemInstruction.parts[0].text;
+  const today = new Date().toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', day: '2-digit', month: '2-digit', year: 'numeric' });
+  assert.ok(instruction.includes(today), 'thiếu ngày hiện tại');
+  assert.match(instruction, /đọc và tìm tin nhắn/);
+  assert.match(instruction, /không thể đổi mật khẩu/);
+  assert.match(instruction, /Đổi mật khẩu, Bảo mật/);
+});
+
 test('mọi request tới Gemini dùng mức suy nghĩ thấp và giữ giới hạn token', async (t) => {
   const bodies = mockGemini(t);
   await aiService.getReply([{ role: 'user', content: 'chào' }], []);
@@ -58,7 +69,7 @@ test('hết hạn mức (429) báo lỗi rõ ràng và không retry', async (t) 
 test('không có tên thì dùng chỉ dẫn mặc định, có bộ nhớ thì vẫn giữ tên', async (t) => {
   const bodies = mockGemini(t);
   await aiService.getReply([{ role: 'user', content: 'chào' }], []);
-  assert.equal(bodies[0].systemInstruction.parts[0].text, 'Bạn là trợ lý AI thân thiện, trả lời ngắn gọn bằng tiếng Việt.');
+  assert.ok(bodies[0].systemInstruction.parts[0].text.startsWith('Bạn là trợ lý AI thân thiện, trả lời ngắn gọn bằng tiếng Việt. Bây giờ là '));
   await aiService.getReply([{ role: 'user', content: 'chào' }], ['thích ngắn gọn'], 'Luna');
   const withMemory = bodies[1].systemInstruction.parts[0].text;
   assert.match(withMemory, /Bạn là Luna/);

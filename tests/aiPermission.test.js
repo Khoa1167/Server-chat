@@ -238,3 +238,11 @@ test('verifyStepUpFactor từ chối khi chưa có Passkey/TOTP, thiếu mã 6 s
   await assert.rejects(authService.verifyStepUpFactor({ _id: 'u2' }, {}), { statusCode: 401 });
   await assert.rejects(authService.verifyStepUpFactor({ _id: 'u2' }, { stepUpChallengeToken: 'a'.repeat(43) }), { statusCode: 401 });
 });
+
+test('messages.read chỉ mở các action đọc tin local, cấp 1, không gồm gửi/gọi', () => {
+  const read = CAPABILITY_CATALOG.find((capability) => capability.key === 'messages.read');
+  assert.equal(read.tier, 1);
+  assert.deepEqual(read.actions, ['find_room', 'read_recent_messages', 'search_messages']);
+  const owners = CAPABILITY_CATALOG.flatMap((capability) => capability.actions);
+  assert.equal(new Set(owners).size, owners.length);
+});
