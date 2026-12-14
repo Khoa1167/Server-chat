@@ -113,3 +113,17 @@ test('tạo DM mới báo room:added cho cả người mở lẫn đối phươn
   assert.deepEqual(emitted, [['user:alice', 'room:added'], ['user:bob', 'room:added']]);
   assert.deepEqual(joined, [['user:alice', 'dm1'], ['user:bob', 'dm1']]);
 });
+
+test('đăng xuất xóa hẳn thiết bị hiện tại để giải phóng chỗ', async (t) => {
+  const pull = t.mock.method(User, 'updateOne', async () => ({}));
+  t.mock.method(Room, 'find', () => ({ select: async () => [] }));
+  t.mock.method(require('../src/models/PushSubscription'), 'deleteOne', async () => ({}));
+  const user = { _id: '507f1f77bcf86cd799439011', devices: [{ deviceId: 'dev_a' }, { deviceId: 'dev_b' }] };
+
+  await authService.logout(user, 'dev_a', null);
+  assert.deepEqual(pull.mock.calls[0].arguments, [{ _id: user._id }, { $pull: { devices: { deviceId: 'dev_a' } } }]);
+
+  await authService.logout(user, 'dev_unknown', null);
+  await authService.logout(user, undefined, null);
+  assert.equal(pull.mock.calls.length, 1);
+});

@@ -1266,6 +1266,10 @@ async function resetPassword({ email, resetToken, newPassword }, io) {
 const NS_DEVICE_PASSWORD = 'device-password';
 const NS_DEVICE_RENEWAL = 'device-renewal';
 
+const MAX_ACTIVE_DEVICES = 5;
+// code DEVICE_LIMIT để client mở hộp thoại gỡ thiết bị ngay lúc đăng nhập.
+const deviceLimitError = () => new AppError('Tài khoản đã đạt giới hạn 5 thiết bị đang hoạt động. Vui lòng gỡ bớt thiết bị cũ.', 400, { code: 'DEVICE_LIMIT' });
+
 // Helper emit debounced key:changed event
 const debouncedKeyChangedTimers = new Map();
 function triggerDebouncedKeyChanged(io, userId) {
@@ -1385,9 +1389,9 @@ async function registerOrRenewDevice(currentUser, { deviceId, e2eeKeyId, publicK
       if (!existingDevice) {
         // Nhánh 1: Device chưa tồn tại (Device Mới)
         const activeDevicesCount = user.devices.filter(d => !d.isRevoked).length;
-        if (activeDevicesCount >= 5) {
+        if (activeDevicesCount >= MAX_ACTIVE_DEVICES) {
           if (isReplicaSet && session) { await session.abortTransaction(); session.endSession(); }
-          throw new AppError('Tài khoản đã đạt giới hạn 5 thiết bị đang hoạt động. Vui lòng gỡ bớt thiết bị cũ.', 400);
+          throw deviceLimitError();
         }
 
         user.devices.push({
@@ -1404,6 +1408,10 @@ async function registerOrRenewDevice(currentUser, { deviceId, e2eeKeyId, publicK
         shouldEmitThisTry = true;
       } else if (existingDevice.isRevoked) {
         // Nhánh 2: Device tồn tại và isRevoked === true (Reactivation)
+        if (user.devices.filter(d => !d.isRevoked).length >= MAX_ACTIVE_DEVICES) {
+          if (isReplicaSet && session) { await session.abortTransaction(); session.endSession(); }
+          throw deviceLimitError();
+        }
         existingDevice.isRevoked = false;
         existingDevice.revokedAt = null;
         existingDevice.publicKey = publicKey;
@@ -1536,16 +1544,14 @@ function listDevices(currentUser, includeRevoked) {
     .map(d => { const { tokenHash, ...rest } = d.toObject(); return rest; });
 }
 
-// Logout: thu hồi token hiện tại (xóa tokenHash của thiết bị) — khác revokeDevice, không xóa hẳn thiết bị.
+// Logout: xóa hẳn thiết bị hiện tại (client đã xóa khóa) để nó không chiếm chỗ trong giới hạn thiết bị.
 async function logout(currentUser, deviceId, io) {
-  if (deviceId) {
-    const device = currentUser.devices.find(d => d.deviceId === deviceId);
-    if (device) {
-      device.tokenHash = null;
-      await currentUser.save();
-      await pushSubscriptions.removePushSubscription(currentUser._id, deviceId);
-      disconnectDevices(io, currentUser._id, [deviceId]);
-    }
+  if (deviceId && currentUser.devices.some(d => d.deviceId === deviceId)) {
+    await User.updateOne({ _id: currentUser._id }, { $pull: { devices: { deviceId } } });
+    await pushSubscriptions.removePushSubscription(currentUser._id, deviceId);
+    disconnectDevices(io, currentUser._id, [deviceId]);
+    await rotateDmSenderKeyEpochsForUser(currentUser._id, io);
+    triggerDebouncedKeyChanged(io, currentUser._id);
   }
   // Bootstrap token (chưa đăng ký thiết bị, hạn sẵn 15 phút) — không có gì để thu hồi thêm
   return { message: 'Đã đăng xuất' };
